@@ -31,6 +31,16 @@ inline void deq16_q4k(device const uchar * row, uint k0, thread half * out) {
 
 inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * out) {
     if (wtype == 12) { deq16_q4k(row, k0, out); return; }
+    if (wtype == T_NVFP4) {     // one sub-block; value * scale is exact in half (<= 4 + 3 significant bits, |w| <= 2688)
+        device const block_nvfp4 * b = (device const block_nvfp4 *) row + k0 / 64;
+        const uint s = (k0 % 64) / 16;
+        const float d = ue4m3h(b->d[s]);
+        device const uint * q = (device const uint *) (b->qs + 8 * s);
+        const uint w0 = q[0], w1 = q[1];
+        thread half4 * o = (thread half4 *) out;
+        o[0] = half4(fp4lo(w0) * d); o[1] = half4(fp4lo(w1) * d); o[2] = half4(fp4hi(w0) * d); o[3] = half4(fp4hi(w1) * d);
+        return;
+    }
     if (wtype == 8) {           // Q8_0: int8 * d. |q| <= 127 is exact in half, so the half product is the correctly rounded w
         device const block_q8_0 * b = (device const block_q8_0 *) row + k0 / 32;
         const half d = b->d;
@@ -169,7 +179,7 @@ struct MoeGemmArgs {
     uint w_lo, w_hi, expert_bytes, row_bytes;
     uint wtype, nrows, K, x_off;
     uint gather, perm_off, tiles_off, ntiles_off;
-    uint out_off, ldo, situ, pad;
+    uint out_off, ldo, situ, scale_off;     // scale_off: NVFP4 (wtype 40) per-expert output scales at PB + scale_off
     float beta, lbeta, pad2, pad3;
 };
 
@@ -458,7 +468,7 @@ template [[host_name("k_gemm5")]] kernel void k_gemm3<2, 2>(device const uchar *
 // situ: the 64 staged weight rows are, per simdgroup row-half sr, gate rows i0+16sr..+15 then the matching up rows, so
 // accumulator r (gate) and r + 2 (up) of a simdgroup hold the same (token, i) elements.
 template <int NT, int DB>
-kernel void k_moe_gemm3(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmArgs & a [[buffer(5)]],
+kernel void k_moe_gemm3(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant MoeGemmArgs & a [[buffer(5)]],
                         uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup half sa_[DB][GM_BM * GM_BK];
@@ -518,6 +528,11 @@ kernel void k_moe_gemm3(device const uchar * W [[buffer(0)]], device float * A [
             cur ^= 1;
         }
     }
+    if (a.wtype == T_NVFP4) {
+        // per-expert output scale, as a diagonal right-multiply (layout independent)
+        const simdgroup_float8x8 dsc = simdgroup_float8x8(((device const float *) (PB + a.scale_off))[e]);
+        for (int i = 0; i < 16; i++) simdgroup_multiply(mc[i], mc[i], dsc);
+    }
     for (int t = 0; t < 4; t++) {
         const uint tl0 = st * 32 + t * 8;
         if (tl0 >= cnt) break;
@@ -544,9 +559,9 @@ kernel void k_moe_gemm3(device const uchar * W [[buffer(0)]], device float * A [
         }
     }
 }
-template [[host_name("k_moe_gemm3")]] kernel void k_moe_gemm3<2, 1>(device const uchar *, device float *, constant MoeGemmArgs &, uint2, ushort, ushort, ushort);
-template [[host_name("k_moe_gemm4")]] kernel void k_moe_gemm3<4, 1>(device const uchar *, device float *, constant MoeGemmArgs &, uint2, ushort, ushort, ushort);
-template [[host_name("k_moe_gemm5")]] kernel void k_moe_gemm3<2, 2>(device const uchar *, device float *, constant MoeGemmArgs &, uint2, ushort, ushort, ushort);
+template [[host_name("k_moe_gemm3")]] kernel void k_moe_gemm3<2, 1>(device const uchar *, device const uchar *, device float *, constant MoeGemmArgs &, uint2, ushort, ushort, ushort);
+template [[host_name("k_moe_gemm4")]] kernel void k_moe_gemm3<4, 1>(device const uchar *, device const uchar *, device float *, constant MoeGemmArgs &, uint2, ushort, ushort, ushort);
+template [[host_name("k_moe_gemm5")]] kernel void k_moe_gemm3<2, 2>(device const uchar *, device const uchar *, device float *, constant MoeGemmArgs &, uint2, ushort, ushort, ushort);
 
 // ---- top-k per token (grid T, 32 threads) -> sel[t][16] = ids (as float) + weights
 struct TopkBArgs { uint logits_off, bias_off, sel_off, T; float wscale; uint pad0, pad1, pad2; };

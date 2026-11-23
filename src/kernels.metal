@@ -60,6 +60,40 @@ struct block_q4_K { half d; half dmin; uchar scales[12]; uchar qs[128]; };
 struct block_q6_K { uchar ql[128]; uchar qh[64]; char scales[16]; half d; };
 struct block_q8_0 { half d; char qs[32]; };
 struct block_q5_0 { half d; uchar qh[4]; uchar qs[16]; };
+// NVFP4 (the model's native expert format): 64 weights = 4 sub-blocks of 16, each with an unsigned E4M3 scale; 4-bit E2M1
+// values. In sub-block s, byte j of qs[8s..8s+8) holds weight j (low nibble) and weight 8 + j (high nibble). The tensor
+// additionally carries one f32 scale per expert that multiplies the expert's output.
+struct block_nvfp4 { uchar d[4]; uchar qs[32]; };
+#define T_NVFP4 40
+// E2M1 values doubled (as in ggml); the E4M3 scale decode below halves them back
+constant float kv_fp4[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+// unsigned E4M3 scale * 0.5 (ggml_ue4m3_to_fp32): normal (1 + m/8) 2^(e-7), subnormal m 2^-9; 0x7F (NaN) -> 0
+inline float ue4m3h(uint x) {
+    const uint e = (x >> 3) & 15u, m = x & 7u;
+    const float v = e ? as_type<float>(((e + 119u) << 23) | (m << 20)) : float(m) * 0.0009765625f;
+    return x == 0x7Fu ? 0.0f : v;
+}
+inline float4 fp4lo(uint w) { return float4(kv_fp4[w & 15u], kv_fp4[(w >> 8) & 15u], kv_fp4[(w >> 16) & 15u], kv_fp4[(w >> 24) & 15u]); }
+inline float4 fp4hi(uint w) { return float4(kv_fp4[(w >> 4) & 15u], kv_fp4[(w >> 12) & 15u], kv_fp4[(w >> 20) & 15u], kv_fp4[w >> 28]); }
+// decode kernels: a 256-entry threadgroup table maps a whole qs byte to its two values (low nibble, high nibble), one load
+// per two weights; lanes index it independently (a constant-memory table serializes divergent indices)
+inline void fp4_lut_init(threadgroup half2 * lut, uint tid, uint nthreads) {
+    for (uint i = tid; i < 256; i += nthreads) lut[i] = half2(kv_fp4[i & 15u], kv_fp4[i >> 4]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+// one sub-block: byte j of (w0, w1) holds weights j and j + 8; x0..x3 = x[0..16)
+inline float fp4dot16_t(uint w0, uint w1, float4 x0, float4 x1, float4 x2, float4 x3, threadgroup const half2 * lut) {
+    float s = 0;
+    for (short j = 0; j < 4; j++) {
+        s += dot(float2(lut[(w0 >> (8 * j)) & 255u]), float2(x0[j], x2[j]));
+        s += dot(float2(lut[(w1 >> (8 * j)) & 255u]), float2(x1[j], x3[j]));
+    }
+    return s;
+}
+// dot of one 16-weight sub-block (qs words w0, w1) with x[0..16) in x0..x3, unscaled
+inline float fp4dot16(uint w0, uint w1, float4 x0, float4 x1, float4 x2, float4 x3) {
+    return dot(x0, fp4lo(w0)) + dot(x1, fp4lo(w1)) + dot(x2, fp4hi(w0)) + dot(x3, fp4hi(w1));
+}
 
 inline float bf16f(ushort u) { return as_type<float>(uint(u) << 16); }
 inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
@@ -723,7 +757,7 @@ struct MoeArgs {
     uint act_off; float wscale, beta, lbeta;
     uint dn_lo, dn_hi, dn_expert_bytes, dn_row_bytes;
     uint dn_type, out_off; int res_off; uint cs_off;
-    uint convw_off, pad0, pad1, pad2;
+    uint convw_off, gu_type, gu_scale, dn_scale;     // gu_type 40: NVFP4 experts with per-expert scales at PB + *_scale
 };
 
 #define GU_NSG 4
@@ -761,8 +795,26 @@ kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * 
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
     device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
     float sumf[2] = {0, 0};
-    dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
-    const float gt = simd_sum(sumf[0]), up = simd_sum(sumf[1]);
+    float esc = 1.0f;
+    threadgroup half2 lut[256];
+    if (a.gu_type == T_NVFP4) {
+        fp4_lut_init(lut, sg * 32 + lane, GU_NSG * 32);
+        // 144 sub-blocks of 16 per row; lane takes sub-blocks lane, lane + 32, ...
+        device const float * x = A + a.x_off;
+        for (uint sb = lane; sb < E / 16; sb += 32) {
+            device const float4 * x4 = (device const float4 *) (x + sb * 16);
+            const float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
+            for (short r = 0; r < 2; r++) {
+                device const block_nvfp4 * bq = (device const block_nvfp4 *) wp[r] + sb / 4;
+                device const uint * q = (device const uint *) (bq->qs + 8 * (sb % 4));
+                sumf[r] += fp4dot16_t(q[0], q[1], x0, x1, x2, x3, lut) * ue4m3h(bq->d[sb % 4]);
+            }
+        }
+        esc = ((device const float *) (PB + a.gu_scale))[e];
+    } else {
+        dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    }
+    const float gt = simd_sum(sumf[0]) * esc, up = simd_sum(sumf[1]) * esc;
     if (lane == 0) {
         const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
         A[a.act_off + k * FF + i] = act;
@@ -775,7 +827,8 @@ kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * 
 #define DN_NR  2
 
 template <int NR>
-inline void down_rows(device const uchar * eb, uint row0, uint row_bytes, uint type, int b, thread const float4 * xv, float wk, thread float * acc) {
+inline void down_rows(device const uchar * eb, uint row0, uint row_bytes, uint type, int b, thread const float4 * xv, float wk, thread float * acc,
+                      threadgroup const half2 * lut) {
     for (int rr = 0; rr < NR; rr++) {
         device const uchar * rowp = eb + (ulong) (row0 + rr) * row_bytes;
         float sum = 0;
@@ -784,6 +837,14 @@ inline void down_rows(device const uchar * eb, uint row0, uint row_bytes, uint t
             device const packed_char4 * q = (device const packed_char4 *) bq->qs;
             for (int i = 0; i < 8; i++) sum += dot(xv[i], float4(char4(q[i])));
             sum *= float(bq->d);
+        } else if (type == T_NVFP4) {
+            // half-block b (32 weights) = sub-blocks 2h, 2h+1 of block b / 2
+            device const block_nvfp4 * bq = (device const block_nvfp4 *) rowp + b / 2;
+            const uint h = b % 2;
+            device const uint * q = (device const uint *) (bq->qs + 16 * h);
+            const uint w0 = q[0], w1 = q[1], w2 = q[2], w3 = q[3];
+            sum = fp4dot16_t(w0, w1, xv[0], xv[1], xv[2], xv[3], lut) * ue4m3h(bq->d[2 * h]) +
+                  fp4dot16_t(w2, w3, xv[4], xv[5], xv[6], xv[7], lut) * ue4m3h(bq->d[2 * h + 1]);
         } else {
             device const block_q5_0 * bq = (device const block_q5_0 *) rowp + b;
             const uint qh = as_type<uint>(uchar4(*(device const packed_uchar4 *) bq->qh));
@@ -806,6 +867,8 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
                        uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
+    threadgroup half2 lut[256];
+    if (a.dn_type == T_NVFP4) fp4_lut_init(lut, sg * 32 + lane, DN_NSG * 32);
     float acc[DN_NR] = {0, 0};
     for (int s = 0; s < 9; s++) {
         const int f = lane + 32 * s, k = f / 36, b = f % 36;
@@ -813,7 +876,8 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
         float4 xv[8];
         for (int i = 0; i < 8; i++) xv[i] = x4[i];
         const int e = (int) A[a.sel_off + k];
-        down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        const float wk = A[a.sel_off + TOPK + k] * (a.dn_type == T_NVFP4 ? ((device const float *) (PB + a.dn_scale))[e] : 1.0f);
+        down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, wk, acc, lut);
     }
     for (int rr = 0; rr < DN_NR; rr++) {
         const float y = simd_sum(acc[rr]);
