@@ -2191,6 +2191,33 @@ pub struct CtxState { pub n: usize, swa: Vec<u8>, full: Vec<u8>, cs: Vec<u8>, lo
 impl CtxState {
     /// host memory held by this state
     pub fn bytes(&self) -> usize { self.swa.len() + self.full.len() + self.cs.len() + self.logits.len() * 4 }
+
+    /// Serialize (e.g. to keep states on disk across runs). The data is only valid for the same model file, cache type
+    /// and engine version; callers key their files accordingly.
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        w.write_all(b"INKSTAT1")?;
+        for v in [self.n as u64, self.next as u64, self.kvb as u64, self.swa.len() as u64, self.full.len() as u64, self.cs.len() as u64, self.logits.len() as u64] {
+            w.write_all(&v.to_le_bytes())?;
+        }
+        w.write_all(&self.swa)?;
+        w.write_all(&self.full)?;
+        w.write_all(&self.cs)?;
+        w.write_all(unsafe { std::slice::from_raw_parts(self.logits.as_ptr() as *const u8, self.logits.len() * 4) })
+    }
+
+    pub fn read_from(r: &mut impl std::io::Read) -> std::io::Result<CtxState> {
+        let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic != b"INKSTAT1" { return Err(bad("not an inkling context state")); }
+        let mut h = [0u64; 7];
+        for v in h.iter_mut() { let mut b = [0u8; 8]; r.read_exact(&mut b)?; *v = u64::from_le_bytes(b); }
+        let blob = |r: &mut dyn std::io::Read, n: u64| -> std::io::Result<Vec<u8>> { let mut v = vec![0u8; n as usize]; r.read_exact(&mut v)?; Ok(v) };
+        let (swa, full, cs) = (blob(r, h[3])?, blob(r, h[4])?, blob(r, h[5])?);
+        let lb = blob(r, h[6] * 4)?;
+        let logits = lb.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        Ok(CtxState { n: h[0] as usize, next: h[1] as u32, kvb: h[2] as usize, swa, full, cs, logits })
+    }
 }
 
 impl Engine {
