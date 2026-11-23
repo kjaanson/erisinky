@@ -24,7 +24,11 @@ impl Gpu {
         let dev = MTLCreateSystemDefaultDevice().expect("no Metal device");
         let queue = dev.newCommandQueue().expect("queue");
         let opts = MTLCompileOptions::new();
-        opts.setMathMode(MTLMathMode::Fast);
+        opts.setMathMode(match std::env::var("INK_MATH").as_deref() {
+            Ok("safe") => MTLMathMode::Safe,
+            Ok("relaxed") => MTLMathMode::Relaxed,
+            _ => MTLMathMode::Fast,
+        });
         opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
         let lib = dev
             .newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
@@ -39,6 +43,10 @@ impl Gpu {
         if let Some(p) = self.psos.borrow().get(name) { return p.clone(); }
         let f = self.lib.newFunctionWithName(&NSString::from_str(name)).unwrap_or_else(|| panic!("kernel {name} missing"));
         let p = self.dev.newComputePipelineStateWithFunction_error(&f).unwrap_or_else(|e| panic!("pso {name}: {}", e.localizedDescription()));
+        if std::env::var("INK_PSO_INFO").is_ok() {
+            eprintln!("[pso] {name:>18}: max threads/tg {:4}  exec width {}  static tg mem {:5} B",
+                      p.maxTotalThreadsPerThreadgroup(), p.threadExecutionWidth(), p.staticThreadgroupMemoryLength());
+        }
         self.psos.borrow_mut().insert(name.to_string(), p.clone());
         p
     }
@@ -64,6 +72,15 @@ impl Gpu {
     }
 
     pub fn cmd(&self) -> CmdBuf { self.queue.commandBufferWithUnretainedReferences().expect("cmdbuf") }
+}
+
+/// Wait for a command buffer and fail loudly if the GPU reported an error (e.g. a page fault): a failed buffer leaves
+/// garbage in the activations and would otherwise surface much later as wrong tokens.
+pub fn wait_ok(cb: &CmdBuf) {
+    cb.waitUntilCompleted();
+    if let Some(e) = cb.error() {
+        panic!("GPU command buffer failed: {}", e.localizedDescription());
+    }
 }
 
 pub struct Enc {

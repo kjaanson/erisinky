@@ -207,6 +207,7 @@ fn check(o: &Opts) {
     let pf: usize = std::env::var("INK_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut agree = 0;
     let mut worst = 0f32;
+    let (mut kl_sum, mut kl_n) = (0f64, 0usize);
     let kv_disk = engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
     let mut bits_hash = 0xcbf29ce484222325u64;       // over the raw bits of every logit of every checked step
     for pos in 0..toks.len() {
@@ -246,15 +247,67 @@ fn check(o: &Opts) {
         let kl: f32 = r.iter().zip(&lg).map(|(b, a)| { let pb = (b - l2).exp(); pb * ((b - l2) - (a - l1)) }).sum();
         if a1 == a2 { agree += 1; }
         worst = worst.max(kl);
+        kl_sum += kl as f64; kl_n += 1;
         println!("pos {pos:3} tok {:6} argmax ours {a1:6} ref {a2:6} {} maxdiff {maxdiff:.4} KL {kl:.6}", toks[pos], if a1 == a2 { "OK " } else { "XX " });
     }
-    println!("argmax agreement {agree}/{} worst KL {worst:.6}", toks.len() - first_ref.max(pf.saturating_sub(1)));
+    println!("argmax agreement {agree}/{} worst KL {worst:.6} mean KL {:.6}", toks.len() - first_ref.max(pf.saturating_sub(1)), kl_sum / kl_n.max(1) as f64);
     eprintln!("logit bits hash {bits_hash:016x}");
     if eng.tier_on() {
         let (n, (rb, rt)) = (toks.len(), eng.tier_io());
         eprintln!("disk tier: {:.1} MiB in memory, {:.1} MiB on disk only (all in memory: {:.1} MiB); read {:.0} MiB in {:.0} ms",
                   eng.mem().0 as f64 / 1048576.0, eng.kv_disk_bytes(n) as f64 / 1048576.0, eng.kv_exact_bytes(n) as f64 / 1048576.0, rb as f64 / 1048576.0, rt.as_secs_f64() * 1e3);
     }
+}
+
+/// dev: run token 0 of the prompt through the decode step and through the batched path (T=1) for the first n layer
+/// executions, n = 1..48, and compare the outputs (the batched path is the one validated against llama.cpp).
+/// Also repeats the decode step to detect nondeterminism.
+fn bisect(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);
+    let tk = Tokenizer::load(&eng.g);
+    let toks = tk.encode(&o.prompt, true);
+    let rel = |a: &[f32], b: &[f32]| {
+        let num: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+        let den: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
+        (num / den.max(1e-30)).sqrt()
+    };
+    let run_dec = |n: usize| -> Vec<f32> {
+        eng.reset(); eng.set_tokens(0, &toks); eng.stop.set(n);
+        let cb = eng.gpu.cmd(); eng.encode_step(&cb, 0, false, false); cb.commit(); cb.waitUntilCompleted();
+        assert!(cb.error().is_none(), "decode cb error: {:?}", cb.error());
+        eng.arena(eng.probe.get(), engine::E)
+    };
+    let run_pf = |n: usize| -> Vec<f32> {
+        eng.reset(); eng.set_tokens(0, &toks); eng.stop.set(n);
+        let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, 1, false, false); cb.commit(); cb.waitUntilCompleted();
+        assert!(cb.error().is_none(), "prefill cb error: {:?}", cb.error());
+        eng.arena(eng.probe.get(), engine::E)
+    };
+    {
+        // layer 1 internals, decode run vs decode run
+        let ar = eng.ar;
+        let grab = || -> Vec<(&str, Vec<f32>)> {
+            let _ = run_dec(1);
+            vec![("x0", eng.arena(0, engine::E)), ("inp0", eng.arena(ar.inp[0], engine::E)), ("q", eng.arena(ar.q, 3072)), ("gate", eng.arena(ar.gate, 3072)),
+                 ("k", eng.arena(ar.k, 1024)), ("v", eng.arena(ar.v, 1024)), ("rel", eng.arena(ar.rel, 384)), ("sink", eng.arena(ar.sink, 24)),
+                 ("attn_g", eng.arena(ar.attn_g, 3072)), ("mid", eng.arena(engine::Arena::vec(eng.last_mid.get()), engine::E)),
+                 ("fin", eng.arena(ar.fin, engine::E)), ("rlog", eng.arena(ar.rlog, 128)), ("sel", eng.arena(ar.sel_log, 16)),
+                 ("act", eng.arena(ar.act, 8 * 1152)), ("out", eng.arena(engine::Arena::vec(eng.last_out.get()), engine::E))]
+        };
+        let (a, b) = (grab(), grab());
+        for ((n, x), (_, y)) in a.iter().zip(&b) { println!("  layer1 {n:>7}: run-to-run rel {:.3e}  |x| {:.4e}", rel(x, y), x.iter().map(|v| v * v).sum::<f32>().sqrt()); }
+        println!("  sel run1 {:?}\n  sel run2 {:?}", &a[12].1[..8], &b[12].1[..8]);
+    }
+    let max_n: usize = std::env::var("INK_BISECT_N").ok().and_then(|v| v.parse().ok()).unwrap_or(48);
+    for n in 1..=max_n {
+        let d1 = run_dec(n);
+        let d2 = run_dec(n);
+        let p = run_pf(n);
+        let nan = d1.iter().filter(|x| !x.is_finite()).count();
+        println!("layers {n:2}: decode vs batched rel err {:.3e} | decode run-to-run {:.3e} | non-finite {nan}", rel(&d1, &p), rel(&d1, &d2));
+    }
+    eng.stop.set(usize::MAX);
 }
 
 fn stats(name: &str, v: &[f32]) {
@@ -356,7 +409,9 @@ fn prof_pf(o: &Opts) {
                tl.iter().flatten().map(|&c| c.div_ceil(16)).sum::<u32>() * 16); }
     // isolation: run only one class (buffers keep realistic contents, incl. MoE routing, from the full pass)
     let mut tot = 0.0;
+    let only: Option<Vec<String>> = std::env::var("INK_PROF_ONLY").ok().map(|v| v.split(',').map(|x| x.to_string()).collect());
     for (c, name) in engine::CLS_NAMES.iter().enumerate() {
+        if let Some(ref o) = only { if !o.iter().any(|x| x == name) { continue; } }
         once(0);
         let d = med((0..3).map(|_| once(!(1u32 << c) & !(1 << 21))).collect());
         let empty = med((0..3).map(|_| once(u32::MAX)).collect());
@@ -402,7 +457,7 @@ fn vcost(o: &Opts) {
     let pos = 300usize;
     let time = |f: &dyn Fn(&metal::CmdBuf)| -> f64 {
         let mut ts = Vec::new();
-        for _ in 0..12 { let cb = eng.gpu.cmd(); f(&cb); cb.commit(); cb.waitUntilCompleted(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
+        for _ in 0..12 { let cb = eng.gpu.cmd(); f(&cb); cb.commit(); metal::wait_ok(&cb); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
         ts.sort_by(|a, b| a.partial_cmp(b).unwrap()); ts[6] * 1e3
     };
     let step = time(&|cb| eng.encode_step(cb, pos, true, true));
@@ -413,20 +468,54 @@ fn vcost(o: &Opts) {
     }
 }
 
+/// dev: perplexity of a text (-f FILE / -p) under the model, token by token through the decode path (fp32 activations);
+/// also the fraction of positions where the greedy choice is the actual next token. No reference needed.
+fn ppl(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    let tk = Tokenizer::load(&eng.g);
+    let mut toks = tk.encode(&o.prompt, true);
+    toks.truncate(o.n.max(2).min(o.ctx - 64));
+    eng.reserve(toks.len() + 1, false);
+    eng.reset();
+    eng.set_tokens(0, &toks);
+    let (mut nll, mut top1, mut n) = (0f64, 0usize, 0usize);
+    for pos in 0..toks.len() - 1 {
+        let cb = eng.gpu.cmd();
+        eng.encode_step(&cb, pos, true, false);
+        cb.commit();
+        metal::wait_ok(&cb);
+        let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
+        let m = lg.iter().cloned().fold(f32::MIN, f32::max);
+        let lse = m as f64 + lg.iter().map(|&x| ((x - m) as f64).exp()).sum::<f64>().ln();
+        let next = toks[pos + 1] as usize;
+        nll += lse - lg[next] as f64;
+        if lg[next] >= m { top1 += 1; }
+        n += 1;
+    }
+    println!("{} tokens: perplexity {:.4}  mean NLL {:.5}  top-1 {:.2}%", n, (nll / n as f64).exp(), nll / n as f64, 100.0 * top1 as f64 / n as f64);
+}
+
 fn main() {
     let (cmd, o) = parse();
     match cmd.as_str() {
         "check" => check(&o),
+        "bisect" => bisect(&o),
         "debug" => debug(&o),
         "prof" => prof(&o),
         "routes" => routes(&o),
         "vcost" => vcost(&o),
+        "ppl" => ppl(&o),
         "prof_pf" => prof_pf(&o),
         "kmoe" => {
             let eng = Engine::load(&o.model, 4096);
 
             println!("k_moe_gu   (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_gu", (engine::FF / 4, 8), 128));
             println!("k_moe_down (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_down", (engine::E / 4, 1), 64));
+            for t in [1, 2, 4, 8] {
+                let n = format!("k_mvt_gu{t}");
+                let g = eng.kbench_moe(&n, (engine::FF / 4, 8), 128);
+                println!("{n:>11}: {g:6.1} GB/s of weights, {:5.1} token-GB/s", g * t as f64);
+            }
         }
         "kgemm" => {
             let eng = Engine::load(&o.model, 4096);
@@ -597,6 +686,14 @@ fn main() {
             std::fs::write(format!("{}.swa", o.reference), &swa).unwrap();
             std::fs::write(format!("{}.full", o.reference), &full).unwrap();
             println!("{} tokens: sliding-window payload {:.1} MiB, full-attention payload {:.1} MiB", pt.len(), swa.len() as f64 / 1048576.0, full.len() as f64 / 1048576.0);
+        }
+        "m1peak" => {
+            // simdgroup-matrix ceilings on this GPU (see k_sgpeak)
+            let eng = Engine::load(&o.model, 4096);
+            for (mode, name) in [(0u32, "MMA only (registers)"), (1, "MMA + threadgroup loads"), (2, "full GEMM k-step (Q4_K dequant + staging)")] {
+                let tf = eng.kbench_sgpeak(mode, 512, 256);
+                println!("{name:>42}: {tf:5.2} TFLOPs");
+            }
         }
         "kpeak" => {
             let eng = Engine::load(&o.model, 4096);

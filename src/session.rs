@@ -1,7 +1,7 @@
 //! A generation session: owns the context (tokens + KV/conv state on the GPU), prefill and decode loops.
 
 use crate::engine::Engine;
-use crate::metal::CmdBuf;
+use crate::metal::{wait_ok, CmdBuf};
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
 use objc2_metal::MTLCommandBuffer;
@@ -55,7 +55,7 @@ impl<'a> Session<'a> {
             last = Some(cb);
             p0 += t;
         }
-        last.unwrap().waitUntilCompleted();
+        wait_ok(&last.unwrap());
         self.n_past = end;
         self.stats.prompt_tokens += all.len();
         self.stats.prompt_time += t0.elapsed();
@@ -94,7 +94,7 @@ impl<'a> Session<'a> {
                         inflight.push_back(step(pos));
                     }
                     let (pos, cb) = inflight.pop_front().unwrap();
-                    cb.waitUntilCompleted();
+                    wait_ok(&cb);
                     self.n_past = pos + 1;
                     tok = eng.token_at(pos + 1);
                     n += 1;
@@ -113,7 +113,7 @@ impl<'a> Session<'a> {
             while !stop {
                 eng.set_tokens(self.n_past, &[tok]);
                 eng.gen_reserve(self.n_past);
-                eng.step(self.n_past, true, false).waitUntilCompleted();
+                wait_ok(&eng.step(self.n_past, true, false));
                 self.n_past += 1;
                 tok = sampler.sample(eng.logits());
                 n += 1;
