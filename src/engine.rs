@@ -2512,3 +2512,61 @@ impl Engine {
         out
     }
 }
+
+// ======================================================================== context state save / restore
+/// A copy of the context after its first `n` tokens: everything a later [`Engine::restore_state`] needs to continue
+/// from position `n` exactly as if those tokens had just been processed - the K/V rows of every slot (the sliding-window
+/// rings hold at most one window), the short-conv states and the logits of position `n - 1` (with the greedy next token).
+/// Uses: prompt caching across requests, several conversations on one engine, regenerating an answer.
+pub struct CtxState { pub n: usize, swa: Vec<u8>, full: Vec<u8>, cs: Vec<u8>, logits: Vec<f32>, next: u32, kvb: usize }
+
+impl CtxState {
+    /// host memory held by this state
+    pub fn bytes(&self) -> usize { self.swa.len() + self.full.len() + self.cs.len() + self.logits.len() * 4 }
+}
+
+impl Engine {
+    /// rows [0, rows) of every (slot, K|V, group) block of a cache buffer with `cap` rows per block
+    fn kv_rows(&self, buf: &Buf, cap: usize, nblk: usize, rows: usize, out: &mut Vec<u8>) {
+        let rb = HD * self.kvb;
+        out.reserve(nblk * rows * rb);
+        let src = buf.contents().as_ptr() as *const u8;
+        for blk in 0..nblk { out.extend_from_slice(unsafe { std::slice::from_raw_parts(src.add(blk * cap * rb), rows * rb) }); }
+    }
+    fn kv_rows_back(&self, buf: &Buf, cap: usize, nblk: usize, rows: usize, data: &[u8]) {
+        let rb = HD * self.kvb;
+        assert_eq!(data.len(), nblk * rows * rb);
+        let dst = buf.contents().as_ptr() as *mut u8;
+        for blk in 0..nblk { unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().add(blk * rows * rb), dst.add(blk * cap * rb), rows * rb); } }
+    }
+
+    /// Copy the state after the first `n` tokens (`n` >= 1, already processed; the logits must be those of position
+    /// `n - 1`, i.e. the last prefill or step ran with logits). Nothing may be in flight on the GPU. Not with --kv-disk.
+    pub fn save_state(&self, n: usize) -> CtxState {
+        assert!(self.tier.is_none(), "context states need the in-memory K/V cache (no --kv-disk)");
+        assert!(n >= 1 && n <= self.full_cap.get() && n.min(EXT) <= self.swa_cap.get(), "save_state({n}) beyond the K/V capacity");
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let (mut swa, mut full) = (Vec::new(), Vec::new());
+        self.kv_rows(&self.kv_swa.borrow(), self.swa_cap.get(), n_swa * 2 * NKV, n.min(EXT), &mut swa);
+        self.kv_rows(&self.kv_full.borrow(), self.full_cap.get(), (N_SLOT - n_swa) * 2 * NKV, n, &mut full);
+        let cs = unsafe { std::slice::from_raw_parts(self.cs.contents().as_ptr() as *const u8, self.cs.length()) }.to_vec();
+        CtxState { n, swa, full, cs, logits: self.logits().to_vec(), next: self.token_at(n), kvb: self.kvb }
+    }
+
+    /// Continue from a saved state: positions >= `s.n` of the cache are stale and get overwritten as tokens are
+    /// processed; the logits and the greedy next token (`token_at(s.n)`) are those of the saved position.
+    /// Nothing may be in flight on the GPU.
+    pub fn restore_state(&self, s: &CtxState) {
+        assert!(self.tier.is_none() && s.kvb == self.kvb, "state from an engine with a different K/V cache type");
+        self.reserve(s.n + 1, true);
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        self.kv_rows_back(&self.kv_swa.borrow(), self.swa_cap.get(), n_swa * 2 * NKV, s.n.min(EXT), &s.swa);
+        self.kv_rows_back(&self.kv_full.borrow(), self.full_cap.get(), (N_SLOT - n_swa) * 2 * NKV, s.n, &s.full);
+        unsafe {
+            std::ptr::copy_nonoverlapping(s.cs.as_ptr(), self.cs.contents().as_ptr() as *mut u8, s.cs.len());
+            let lg = (self.act.borrow().contents().as_ptr() as *mut f32).add(self.ar.logits as usize);
+            std::ptr::copy_nonoverlapping(s.logits.as_ptr(), lg, s.logits.len());
+        }
+        self.set_tokens(s.n, &[s.next]);
+    }
+}
