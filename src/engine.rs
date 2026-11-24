@@ -393,6 +393,9 @@ pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
     pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
+    /// external input embeddings (f32 rows of E, e.g. from the vision encoder), referenced from `toks` as -(row+1);
+    /// rows in use: `ext_n`
+    ext: RefCell<Buf>, ext_n: std::cell::Cell<usize>,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -511,7 +514,8 @@ impl Engine {
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
-        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
+        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"))
+            + include_str!("vision.metal");
         let kvb = if kv8 { 1 } else { 2 };
         let gpu = Gpu::new(&src, KERNELS);
         let w = gpu.buffer_nocopy(g.map, g.map_len);
@@ -539,6 +543,7 @@ impl Engine {
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
         let toks = gpu.buffer((max_ctx + 8) * 4);
+        let ext = RefCell::new(gpu.buffer(E * 4));
         let ctr = gpu.buffer(4096 * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
@@ -564,7 +569,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ext, ext_n: std::cell::Cell::new(0), ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
@@ -1214,6 +1219,28 @@ impl Engine {
         let p = self.toks.contents().as_ptr() as *mut i32;
         for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
     }
+    /// Input embeddings instead of tokens for positions start.. (rows of E floats, e.g. an image from the vision
+    /// encoder). They are used as is (no token_embd_norm). Rows accumulate until `clear_embeddings`; call both only
+    /// while the GPU is idle (the buffer may be replaced when it grows).
+    pub fn set_embeddings(&self, start: usize, rows: &[f32]) {
+        assert!(rows.len() % E == 0);
+        let (n, r0) = (rows.len() / E, self.ext_n.get());
+        let need = (r0 + n) * E * 4;
+        if self.ext.borrow().length() < need {
+            let nb = self.gpu.buffer(need.next_power_of_two().max(need));
+            unsafe { std::ptr::copy_nonoverlapping(self.ext.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8, r0 * E * 4); }
+            *self.ext.borrow_mut() = nb;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), (self.ext.borrow().contents().as_ptr() as *mut f32).add(r0 * E), rows.len()); }
+        let p = self.toks.contents().as_ptr() as *mut i32;
+        for i in 0..n { unsafe { *p.add(start + i) = -((r0 + i + 1) as i32); } }
+        self.ext_n.set(r0 + n);
+    }
+    /// forget all input embeddings (positions that still refer to them must not be run again); frees a large buffer
+    pub fn clear_embeddings(&self) {
+        self.ext_n.set(0);
+        if self.ext.borrow().length() > (16 << 20) { *self.ext.borrow_mut() = self.gpu.buffer(E * 4); }
+    }
     pub fn arena(&self, off: u32, n: usize) -> Vec<f32> {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(off as usize), n).to_vec() }
     }
@@ -1748,7 +1775,7 @@ impl Engine {
             e.buf(&self.pb, 0, 1);
         }
         e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks, 0, 6);
-        e.buf(&self.ctr, 0, 7);
+        e.buf(&self.ctr, 0, 7); e.buf(&self.ext.borrow(), 0, 12);
     }
 
     pub(crate) fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
@@ -2093,6 +2120,17 @@ impl Engine {
         }
         self.last_out.set(out); self.last_mid.set(mid);
         out
+    }
+
+    /// GEMMs for other models sharing the engine's kernels (the vision encoder): Y[t][rows] = X[t][k] . W[rows][k]^T over
+    /// whatever buffers are bound at 0 (weights) and 2 (activations); segs: (weight byte offset, ggml type, rows, k,
+    /// input offset, output offset), offsets into the activations in floats, row stride of the output = rows
+    pub fn gemm_ext(&self, e: &Enc, segs: &[(u64, u32, u32, u32, u32, u32)], t: usize) {
+        let gs: Vec<GSeg> = segs.iter().map(|&(off, ty, rows, k, i, o)| {
+            let (bs, be) = type_block(ty);
+            GSeg { w_lo: off as u32, w_hi: (off >> 32) as u32, row_bytes: k / be as u32 * bs as u32, wtype: ty, nrows: rows, k, in_off: i, out_off: o, ldo: rows, ..Default::default() }
+        }).collect();
+        self.gemm(e, 31, &gs, t);
     }
 
     // ======================================================================== batched prefill

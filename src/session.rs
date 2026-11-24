@@ -8,6 +8,9 @@ use objc2_metal::MTLCommandBuffer;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+/// the chat template's image placeholder (`<|unused_200054|>` after `<|content_image|>`): replaced by the image's rows
+pub const IMAGE_SLOT: u32 = 200054;
+
 pub struct Session<'a> {
     pub eng: &'a Engine,
     pub tk: &'a Tokenizer,
@@ -38,14 +41,29 @@ impl<'a> Session<'a> {
 
     /// Feed `toks` (preceded by any pending sampled token) through the model in prefill chunks.
     /// Returns the greedy next token (argmax of the last position); logits stay available in the engine.
-    pub fn prefill(&mut self, toks: &[u32]) -> u32 {
+    pub fn prefill(&mut self, toks: &[u32]) -> u32 { self.prefill_images(toks, &[]) }
+
+    /// `prefill` with images: each IMAGE_SLOT token in `toks` stands for the embedding rows of the next image of
+    /// `images` (from the vision encoder), which take its place (one position per row).
+    pub fn prefill_images(&mut self, toks: &[u32], images: &[Vec<f32>]) -> u32 {
         let mut all: Vec<u32> = self.pending.take().into_iter().collect();
-        all.extend_from_slice(toks);
+        let mut spans = Vec::new();         // (index in all, image)
+        let mut imgs = images.iter();
+        for &t in toks {
+            if t == IMAGE_SLOT {
+                let rows = imgs.next().expect("more image slots than images");
+                spans.push((all.len(), rows));
+                all.extend(std::iter::repeat(0).take(rows.len() / crate::engine::E));
+            } else { all.push(t); }
+        }
+        assert!(imgs.next().is_none(), "more images than image slots");
         assert!(!all.is_empty());
         assert!(self.n_past + all.len() < self.eng.max_ctx, "context full ({} tokens)", self.eng.max_ctx);
         let t0 = Instant::now();
         self.eng.tier_leave(self.n_past);       // (--kv-disk) a prefill attends through the whole cache in memory
         self.eng.set_tokens(self.n_past, &all);
+        self.eng.clear_embeddings();
+        for (i, rows) in spans { self.eng.set_embeddings(self.n_past + i, rows); }
         let end = self.n_past + all.len();
         self.eng.reserve(end + 1, true);
         self.eng.ensure_batch(all.len().min(self.eng.chunk));
