@@ -28,6 +28,7 @@ commands:
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
+  statecheck        verify Engine::save_state / restore_state (and their serialization) against an uninterrupted run
 
 options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
@@ -687,6 +688,7 @@ fn main() {
         "batch" => run_batch(&o),
         "bench-batch" => bench_batch(&o),
         "check-batch" => check_batch(&o),
+        "statecheck" => statecheck(&o),
         "prof-batch" => prof_batch(&o),
         "bench-offload" => {
             let eng = Engine::load(&o.model, o.ctx);
@@ -1103,4 +1105,46 @@ fn run_serve(o: &Opts) {
         "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/sft_adapter_v3_best.imsa"
     };
     webui::run_server(&eng, tk, path, o.port, o.max_kv, temp, o.seed);
+}
+
+/// `Engine::save_state` / `restore_state`: prefill A, save; run an unrelated prompt; restore (from memory and from the
+/// serialized bytes) and prefill B. The logits must be bit-identical to prefilling A then B without the interruption.
+fn statecheck(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    let tk = Tokenizer::load(&eng.g);
+    let a = tk.encode(&first_turn(o, "Write a short poem about the sea."), true);
+    let b = tk.encode("<|message_user|><|content_text|>Now one about mountains.<|end_message|><|message_assistant|>", false);
+    let other = tk.encode(&first_turn(o, "What is 17 times 23?"), true);
+    let hash = |v: &[f32]| v.iter().fold(0xcbf29ce484222325u64, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3));
+    let mut ok = true;
+    // reference: A then B, uninterrupted
+    eng.reset();
+    let mut s = Session::new(&eng, &tk);
+    s.prefill(&a);
+    let ref_a = hash(eng.logits());
+    s.prefill(&b);
+    let want = hash(eng.logits());
+    // A, save
+    eng.reset();
+    let mut s = Session::new(&eng, &tk);
+    s.prefill(&a);
+    let st = eng.save_state(a.len());
+    let mut bytes = Vec::new();
+    st.write_to(&mut bytes).unwrap();
+    for (name, state) in [("in memory", st), ("serialized", engine::CtxState::read_from(&mut bytes.as_slice()).unwrap())] {
+        // an unrelated prompt overwrites the cache
+        eng.reset();
+        Session::new(&eng, &tk).prefill(&other);
+        eng.restore_state(&state);
+        let got_a = hash(eng.logits());
+        let mut s = Session::resume(&eng, &tk, a.len());
+        s.prefill(&b);
+        let got = hash(eng.logits());
+        let same = got_a == ref_a && got == want;
+        ok &= same;
+        println!("restore {name:>10} ({} tokens, {:.1} MiB): logits after A {}, after B {}", state.n, state.bytes() as f64 / (1 << 20) as f64,
+                 if got_a == ref_a { "identical" } else { "DIFFERENT" }, if got == want { "identical" } else { "DIFFERENT" });
+    }
+    println!("{}", if ok { "PASS" } else { "FAIL" });
+    if !ok { std::process::exit(1); }
 }
