@@ -1690,9 +1690,10 @@ template [[host_name("k_gemm_sg4_p")]] kernel void k_gemm_sg<4, 1>(device const 
 struct MoeGemmHArgs {
     uint w_lo, w_hi, expert_bytes, row_bytes, wtype, nrows, K, xh_off;
     uint tiles_off, ntiles_off, out_off, ldo, situ, aw_off; float beta, lbeta;
+    uint scale_off, pad;     // scale_off != 0: NVFP4 experts, per-expert f32 output scales at PB + scale_off
 };
 template <int NSG, int PAIR = 0>
-kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
+kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
                      uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half sa[2][HB_M * HB_K];
     const uint cb = tgq.y;
@@ -1724,19 +1725,20 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
         buf ^= 1;
     }
     if (!on) return;
+    const float esc = a.scale_off ? ((device const float *) (PB + a.scale_off))[e] : 1.0f;
     if (!a.situ) {
         device half * yd = (device half *) (A + a.out_off);
         if (PAIR) {
             for (short p = 0; p < 16; ++p) {
                 const auto ix = cT.get_multidimensional_index((short) (2 * p));
                 const uint r = ix[0], t = ts0 + ix[1];
-                if (t < cnt) *(device half2 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) = half2(float2(cT[2 * p], cT[2 * p + 1]));
+                if (t < cnt) *(device half2 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) = half2(float2(cT[2 * p], cT[2 * p + 1]) * esc);
             }
         } else {
             for (short q = 0; q < 8; ++q) {
                 const auto ix = cT.get_multidimensional_index((short) (4 * q));
                 const uint r = ix[0], t = ts0 + ix[1];
-                if (t < cnt) *(device half4 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) = half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]));
+                if (t < cnt) *(device half4 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) = half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]) * esc);
             }
         }
         return;
@@ -1749,8 +1751,8 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
                 const auto ix = cT.get_multidimensional_index(i);      // gate rows r..r+1; i+8 holds the matching up rows
                 const uint r = ix[0], t = ts0 + ix[1];
                 if (t < cnt) {
-                    const float2 gt = float2(cT[i], cT[i + 1]);
-                    const float2 up = float2(cT[i + 8], cT[i + 9]);
+                    const float2 gt = float2(cT[i], cT[i + 1]) * esc;
+                    const float2 up = float2(cT[i + 8], cT[i + 9]) * esc;
                     const float2 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
                     const float2 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
                     *(device half2 *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = half2(o);
@@ -1762,8 +1764,8 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
             const auto ix = cT.get_multidimensional_index((short) (4 * q));          // gate rows r..r+3; quad q+4 holds the matching up rows
             const uint r = ix[0], t = ts0 + ix[1];
             if (t < cnt) {
-                const float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-                const float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
+                const float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]) * esc;
+                const float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]) * esc;
                 const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
                 const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
                 *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = half4(o);
@@ -1771,10 +1773,10 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
         }
     }
 }
-template [[host_name("k_moe_sg8")]] kernel void k_moe_sg<8, 0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
-template [[host_name("k_moe_sg4")]] kernel void k_moe_sg<4, 0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
-template [[host_name("k_moe_sg8_p")]] kernel void k_moe_sg<8, 1>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
-template [[host_name("k_moe_sg4_p")]] kernel void k_moe_sg<4, 1>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_moe_sg8")]] kernel void k_moe_sg<8, 0>(device const uchar *, device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_moe_sg4")]] kernel void k_moe_sg<4, 0>(device const uchar *, device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_moe_sg8_p")]] kernel void k_moe_sg<8, 1>(device const uchar *, device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_moe_sg4_p")]] kernel void k_moe_sg<4, 1>(device const uchar *, device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 
 // ---- loop controllers, gain/forget GEMM with the apply fused into the epilogue (fp16 path).
 // TG = (128-token tile, job, 32-channel block): rows = 32 gain + 32 forget rows of the block, K = 64 (the controller state g, half).

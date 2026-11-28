@@ -256,6 +256,8 @@ pub(crate) struct GemmHArgs { pub nseg: u32, pub t: u32, pub pad: [u32; 2], pub 
 pub(crate) struct MoeGemmHArgs {
     pub w_lo: u32, pub w_hi: u32, pub expert_bytes: u32, pub row_bytes: u32, pub wtype: u32, pub nrows: u32, pub k: u32, pub xh_off: u32,
     pub tiles_off: u32, pub ntiles_off: u32, pub out_off: u32, pub ldo: u32, pub situ: u32, pub aw_off: u32, pub beta: f32, pub lbeta: f32,
+    /// NVFP4 experts: per-expert f32 output scales (PB offset), 0 otherwise
+    pub scale_off: u32, pub pad: u32,
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct CtrlBJob { pub u_off: u32, pub m_off: u32, pub g_off: u32, pub f_off: u32, pub out_off: u32, pub norm_w: u32, pub h_off: i32, pub nof32: u32 }
@@ -620,11 +622,11 @@ impl Engine {
         // the tensor-op (MetalPerformancePrimitives) prefill paths are written for the M5 neural accelerators (GPU family Apple10):
         // on older GPUs the ops run without them (no faster than simdgroup matrices) and the register epilogues' accumulator
         // layout does not hold, so they default to the simdgroup-matrix kernels there. INK_TENSOR=1 / INK_NO_TENSOR=1 override.
-        // NVFP4 experts: only the simdgroup-matrix MoE GEMM (k_moe_gemm3 family) applies their per-expert scales
+        // NVFP4 experts: the simdgroup-matrix MoE GEMM (k_moe_gemm3) and the tensor one (k_moe_sg) apply their per-expert scales
         let has_nvfp4 = layers.iter().any(|l| l.gu.ty == T_NVFP4 || l.dn.ty == T_NVFP4);
         // With upstream PR #3 the register-epilogue (hgemm) kernels also handle the Apple7-9 "pair" accumulator layout, so the
         // layout is probed on every GPU (below); if it is neither quad (M5) nor pair, the simdgroup-matrix kernels are used.
-        let try_tensor = std::env::var("INK_NO_TENSOR").is_err() && !has_nvfp4;
+        let try_tensor = std::env::var("INK_NO_TENSOR").is_err();
         let apple10 = gpu.dev.supportsFamily(objc2_metal::MTLGPUFamily::Apple10);
         let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).min(max_ctx);
         assert!(chunk % 32 == 0 && chunk <= 4096);
@@ -699,7 +701,7 @@ impl Engine {
         // without the register epilogues, pre-M5 GPUs use the simdgroup-matrix kernels (the plain tensor-op ones are slower
         // there); INK_TENSOR=1 forces the latter
         if !eng.hgemm && !apple10 && std::env::var("INK_TENSOR").is_err() { eng.tensor = false; }
-        if !eng.tensor { eprintln!("[inkling] simdgroup-matrix prefill{}", if has_nvfp4 { " (NVFP4 experts)" } else { "" }); }
+        if !eng.tensor { eprintln!("[inkling] simdgroup-matrix prefill"); }
         else if eng.accum_layout == AccumLayout::Pair { eprintln!("[inkling] tensor-op prefill, pair accumulator layout (pre-M5 GPU)"); }
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
         eng
@@ -1402,6 +1404,9 @@ impl Engine {
         if sg_lay == att_lay { sg_lay } else { AccumLayout::Unsupported }
     }
     #[inline] fn is_pair(&self) -> bool { self.accum_layout == AccumLayout::Pair }
+    /// the M5 tensor path (quad accumulator layout): what the batch engine, Kv256kPool, the offloader and multi-stream
+    /// kernels are written for (their register epilogues are not ported to the pre-M5 pair layout)
+    pub fn quad_tensor(&self) -> bool { self.hgemm && self.accum_layout == AccumLayout::Quad }
     #[inline] fn moe_cls(&self) -> &'static [(&'static str, usize, usize); NTC] {
         if self.is_pair() { &MOE_CLS_P } else { &MOE_CLS }
     }
@@ -1626,11 +1631,11 @@ impl Engine {
                         let g = if which == 0 { MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta, scale_off: 0, pad: 0,
                         } } else { MoeGemmHArgs {
                             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                             wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
+                            out_off: b.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0, scale_off: 0, pad: 0,
                         } };
                         e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + which * 4 * NTC + c * 4) * 4, *tg);
@@ -2630,7 +2635,7 @@ impl Engine {
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta, scale_off: l.gu_scale, pad: 0,
                         };
                         p.encode_moe_gu_pf_lora(self, e, ip, &g, lora_names[c], (b.ind as usize + c * 4) * 4, *tg, b.plora_tmp);
                     }
@@ -2640,7 +2645,7 @@ impl Engine {
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta, scale_off: l.gu_scale, pad: 0,
                         };
                         e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
@@ -2653,7 +2658,7 @@ impl Engine {
                     let d = MoeGemmHArgs {
                         w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                         wtype: l.dn.ty, nrows: es, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                        out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
+                        out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0, scale_off: l.dn_scale, pad: 0,
                     };
                     e.pso(&self.gpu.pso(name)); e.bytes(&d, 5);
                     e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC + c * 4) * 4, *tg);
@@ -3081,13 +3086,13 @@ mod accum_layout_tests {
                     w_lo: 0, w_hi: 0, expert_bytes: exp_bytes as u32, row_bytes: row_bytes as u32,
                     wtype: 30, nrows: (2 * FF) as u32, k: k as u32, x_off: xf_off,
                     gather: 1, perm_off, tiles_off: t32_off, ntiles_off: nt32_off,
-                    out_off: oref_off, ldo, situ, pad: 0, beta: 2.0, lbeta: 4.0, pad2: [0.0; 2],
+                    out_off: oref_off, ldo, situ, scale_off: 0, beta: 2.0, lbeta: 4.0, pad2: [0.0; 2],
                 };
                 let mha = MoeGemmHArgs {
                     w_lo: 0, w_hi: 0, expert_bytes: exp_bytes as u32, row_bytes: row_bytes as u32,
                     wtype: 30, nrows: (2 * FF) as u32, k: k as u32, xh_off,
                     tiles_off: th_off, ntiles_off: nth_off, out_off: ogot_off, ldo,
-                    situ, aw_off, beta: 2.0, lbeta: 4.0,
+                    situ, aw_off, beta: 2.0, lbeta: 4.0, scale_off: 0, pad: 0,
                 };
                 let cb = gpu.cmd();
                 let e = Enc::new(&cb);

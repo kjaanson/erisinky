@@ -27,7 +27,6 @@ commands:
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
   bench             greedy prefill + decode benchmark
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
-  check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits, tools/ref_vision:
                     with --mmproj also the image embeddings; --image FILE decodes the image instead of using llama.cpp's pixels)

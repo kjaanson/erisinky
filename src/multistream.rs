@@ -1113,6 +1113,7 @@ const META_KVW_OFF: u32 = 32;
 
 impl<'a> MsEngine<'a> {
     pub fn new(eng: &'a Engine, adapter: MsAdapter, max_kv: usize) -> MsEngine<'a> {
+        assert!(!eng.hgemm || eng.quad_tensor(), "multi-stream kernels are written for the M5 tensor path; not ported to pre-M5 GPUs (pair accumulator layout)");
         let max_kv = max_kv.clamp(512, 8192);
         let init_cap = 512usize.min(max_kv);
         let n_swa = eng.slot_kind.iter().filter(|k| k.0).count();
@@ -1558,6 +1559,7 @@ impl<'a> MsEngine<'a> {
                 aw_off: d.aw,
                 beta: self.eng.situ_beta,
                 lbeta: self.eng.situ_lbeta,
+                scale_off: 0, pad: 0,
             };
             e.pso(&self.eng.gpu.pso(name));
             e.bytes(&g, 5);
@@ -1583,6 +1585,7 @@ impl<'a> MsEngine<'a> {
                 aw_off: 0,
                 beta: 0.0,
                 lbeta: 0.0,
+                scale_off: 0, pad: 0,
             };
             e.pso(&self.eng.gpu.pso(name));
             e.bytes(&dn, 5);
