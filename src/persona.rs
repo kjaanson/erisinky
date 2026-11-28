@@ -270,6 +270,9 @@ struct TInfo {
 }
 
 impl PersonaAdapter {
+    /// any expert (MoE) LoRA tensors
+    pub fn has_moe(&self) -> bool { self.layers.iter().any(|l| l.moe.present()) }
+
     pub fn empty(eng: &Engine, name: &str) -> Self {
         let mut layers = Vec::with_capacity(N_PHYS);
         for _ in 0..N_PHYS {
@@ -506,7 +509,9 @@ pub(crate) struct LinSpec {
 
 impl PersonaHook {
     pub fn new(eng: &Engine, ad0: PersonaAdapter, ad1: PersonaAdapter) -> Self {
-        assert!(!eng.hgemm || eng.quad_tensor(), "persona LoRA prefill kernels are written for the M5 tensor path; not ported to pre-M5 GPUs (pair accumulator layout)");
+        // only the MoE (expert) LoRA prefill kernel uses the M5 quad accumulator layout; linear LoRAs run anywhere
+        assert!(!eng.hgemm || eng.quad_tensor() || !(ad0.has_moe() || ad1.has_moe()),
+                "expert (MoE) LoRA prefill kernels are written for the M5 tensor path; not ported to pre-M5 GPUs (pair accumulator layout)");
         let pb_len = eng.pb.length();
         let pb_live = eng.gpu.buffer(pb_len);
         unsafe {
@@ -556,7 +561,9 @@ impl PersonaHook {
         if self.parts == PersonaParts::Attention {
             (0.0, 0.0)
         } else {
-            (self.w0 * self.ad0.moe_scale, self.w1 * self.ad1.moe_scale)
+            // an adapter without expert tensors contributes no MoE LoRA, whatever its moe_scale
+            (if self.ad0.has_moe() { self.w0 * self.ad0.moe_scale } else { 0.0 },
+             if self.ad1.has_moe() { self.w1 * self.ad1.moe_scale } else { 0.0 })
         }
     }
 
