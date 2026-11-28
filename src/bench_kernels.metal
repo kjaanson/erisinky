@@ -928,3 +928,73 @@ template [[host_name("kb_dir2_dn_8")]] kernel void kb_dir2_dn<8>(device const uc
 
 
 
+
+
+// ---- small-batch (speculative verification) matvec probe: each weight is dequantized once and applied to NT inputs.
+// x for token t at a.x_off + t * E; output act_off + (t * TOPK + k) * FF + i. Same grid as k_moe_gu.
+template <int NR, int NT>
+inline void dot_q4k_t(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float (*sumf)[NT]) {
+    const short ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+    for (int ib = ix; ib < nb; ib += 4) {
+        for (short row = 0; row < NR; ++row) {
+            device const block_q4_K * b = (device const block_q4_K *) w[row] + ib;
+            device const ushort * sc = (device const ushort *) b->scales + iq;
+            const ushort4 q1 = *(device const ushort4 *) ((device const ushort *) b->qs + 16 * iq + 4 * ir);
+            const ushort4 q2 = *(device const ushort4 *) ((device const ushort *) b->qs + 16 * iq + 4 * ir + 32);
+            ushort sc16[4];
+            thread const uchar * sc8 = (thread const uchar *) sc16;
+            sc16[0] = sc[0] & 0x3f3f;
+            sc16[1] = sc[2] & 0x3f3f;
+            sc16[2] = ((sc[4] >> 0) & 0x0f0f) | ((sc[0] & 0xc0c0) >> 2);
+            sc16[3] = ((sc[4] >> 4) & 0x0f0f) | ((sc[2] & 0xc0c0) >> 2);
+            const float d = float(b->d), dm = float(b->dmin);
+            // dequantized weights (scale folded in), shared by every token
+            float wl[16], wh[16];
+            const float s0 = d * sc8[0], s1 = d * sc8[1] / 16.f, s4 = d * sc8[4], s5 = d * sc8[5] / 16.f;
+            for (short i = 0; i < 4; ++i) {
+                wl[2 * i + 0] = s0 * (q1[i] & 0x000F); wl[2 * i + 1] = s0 / 256.f * (q1[i] & 0x0F00);
+                wl[2 * i + 8] = s1 * (q1[i] & 0x00F0); wl[2 * i + 9] = s1 / 256.f * (q1[i] & 0xF000);
+                wh[2 * i + 0] = s4 * (q2[i] & 0x000F); wh[2 * i + 1] = s4 / 256.f * (q2[i] & 0x0F00);
+                wh[2 * i + 8] = s5 * (q2[i] & 0x00F0); wh[2 * i + 9] = s5 / 256.f * (q2[i] & 0xF000);
+            }
+            const float m0 = dm * sc8[2], m1 = dm * sc8[3], m2 = dm * sc8[6], m3 = dm * sc8[7];
+            for (short t = 0; t < NT; ++t) {
+                device const float4 * y4 = (device const float4 *) (x + t * E + ib * 256 + 64 * iq + 8 * ir);
+                const float4 a0 = y4[0], a1 = y4[1], b0 = y4[8], b1 = y4[9], c0 = y4[32], c1 = y4[33], e0 = y4[40], e1 = y4[41];
+                float s = 0;
+                // lane holds y[0..7] (low nibbles of q1 pairs), y[32..39], y[128..135], y[160..167]
+                s += dot(a0, float4(wl[0], wl[1], wl[2], wl[3])) + dot(a1, float4(wl[4], wl[5], wl[6], wl[7]));
+                s += dot(b0, float4(wl[8], wl[9], wl[10], wl[11])) + dot(b1, float4(wl[12], wl[13], wl[14], wl[15]));
+                s += dot(c0, float4(wh[0], wh[1], wh[2], wh[3])) + dot(c1, float4(wh[4], wh[5], wh[6], wh[7]));
+                s += dot(e0, float4(wh[8], wh[9], wh[10], wh[11])) + dot(e1, float4(wh[12], wh[13], wh[14], wh[15]));
+                s -= m0 * (a0[0] + a0[1] + a0[2] + a0[3] + a1[0] + a1[1] + a1[2] + a1[3]);
+                s -= m1 * (b0[0] + b0[1] + b0[2] + b0[3] + b1[0] + b1[1] + b1[2] + b1[3]);
+                s -= m2 * (c0[0] + c0[1] + c0[2] + c0[3] + c1[0] + c1[1] + c1[2] + c1[3]);
+                s -= m3 * (e0[0] + e0[1] + e0[2] + e0[3] + e1[0] + e1[1] + e1[2] + e1[3]);
+                sumf[row][t] += s;
+            }
+        }
+    }
+}
+
+template <int NT>
+kernel void k_mvt_gu(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                     constant MoeArgs & a [[buffer(5)]],
+                     uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint k = tgp.y;
+    const int e = (int) A[a.sel_off + k];
+    const uint i = tgp.x * GU_NSG + sg;
+    const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
+    device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
+    float sumf[2][NT];
+    for (short r = 0; r < 2; ++r) for (short t = 0; t < NT; ++t) sumf[r][t] = 0;
+    dot_q4k_t<2, NT>(wp, E / 256, A + a.x_off, lane, sumf);
+    for (short t = 0; t < NT; ++t) {
+        const float gt = simd_sum(sumf[0][t]), up = simd_sum(sumf[1][t]);
+        if (lane == 0) A[a.act_off + (t * TOPK + k) * FF + i] = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
+    }
+}
+template [[host_name("k_mvt_gu1")]] kernel void k_mvt_gu<1>(device const uchar *, device const uchar *, device float *, constant MoeArgs &, uint2, ushort, ushort);
+template [[host_name("k_mvt_gu2")]] kernel void k_mvt_gu<2>(device const uchar *, device const uchar *, device float *, constant MoeArgs &, uint2, ushort, ushort);
+template [[host_name("k_mvt_gu4")]] kernel void k_mvt_gu<4>(device const uchar *, device const uchar *, device float *, constant MoeArgs &, uint2, ushort, ushort);
+template [[host_name("k_mvt_gu8")]] kernel void k_mvt_gu<8>(device const uchar *, device const uchar *, device float *, constant MoeArgs &, uint2, ushort, ushort);

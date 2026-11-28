@@ -2,7 +2,7 @@
 
 use crate::gguf::*;
 use crate::metal::*;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
@@ -83,7 +83,7 @@ pub const KERNELS: &[&str] = &[
     "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
-    "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
+    "k_gemm", "k_moe_gemm", "k_gemm2", "k_moe_gemm2", "k_gemm3", "k_moe_gemm3", "k_gemm4", "k_moe_gemm4", "k_gemm5", "k_moe_gemm5", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bs", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_touch",
     "k_moe_route4", "k_moe_dir_gu1", "k_moe_dir_gu2", "k_moe_dir_dn1", "k_moe_dir_dn2",
     "k_wo_post_sg8", "k_wo_post_sg4", "k_moe_comb_post_b",
@@ -129,6 +129,12 @@ pub(crate) struct MvArgs { pub nseg: u32, pub eps: f32, pub post: u32, pub ctr: 
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct CtrlJob { pub u_off: u32, pub m_off: u32, pub d_off: u32, pub out_off: u32, pub gain_off: u32, pub forget_off: u32, pub res_out: u32, pub ss_off: u32, pub norm_w: i32, pub ctr: u32 }
+/// k_norm: RMSNorm from per-threadgroup partial sums of squares (mirror kernels.metal)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct NormJob { in_off: u32, out_off: u32, w_off: u32, ss_off: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct NormArgs { n: u32, nparts: u32, eps: f32, tstride: u32, job: [NormJob; 4] }
+
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct CtrlArgs { pub n_c: u32, pub tstride: u32, pub pad: [u32; 2], pub job: [CtrlJob; 4] }
 
@@ -409,11 +415,13 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool,
+    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool, sep_norm: bool, gemm_v: u32, moe_v: u32,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
     pub stop: std::cell::Cell<usize>, done: std::cell::Cell<usize>, pub last_out: std::cell::Cell<usize>, pub last_mid: std::cell::Cell<usize>,
+    /// dev (bisect): arena offset of the output of the last layer execution encoded (decode or batched path)
+    pub probe: std::cell::Cell<u32>,
     pub max_ctx: usize,
     pub n_vocab: usize,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
@@ -520,6 +528,13 @@ impl Engine {
 
         let max_split = MAX_SPLIT;
         let ar = Arena::new(max_split, n_vocab_pad);
+        // the tensor-op (MetalPerformancePrimitives) prefill paths are written for the M5 neural accelerators (GPU family Apple10):
+        // on older GPUs the ops run without them (no faster than simdgroup matrices) and the register epilogues' accumulator
+        // layout does not hold, so they default to the simdgroup-matrix kernels there. INK_TENSOR=1 / INK_NO_TENSOR=1 override.
+        let use_tensor = if std::env::var("INK_NO_TENSOR").is_ok() { false }
+            else if std::env::var("INK_TENSOR").is_ok() { true }
+            else { gpu.dev.supportsFamily(objc2_metal::MTLGPUFamily::Apple10) };
+        if !use_tensor { eprintln!("[inkling] GPU without neural accelerators: simdgroup-matrix prefill"); }
         let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).min(max_ctx);
         assert!(chunk % 32 == 0 && chunk <= 4096);
         assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
@@ -565,12 +580,16 @@ impl Engine {
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
-            hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
-            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
+            ar, kv8, kvb, ba: Default::default(), chunk, tensor: use_tensor,
+            hgemm: use_tensor && std::env::var("INK_NO_HGEMM").is_err(),
+            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), // the fused variants (last threadgroup reads the other threadgroups' plain device stores) rely on cross-threadgroup
+            // coherence that MSL only guarantees for coherent(device) memory: on M1 they read stale data. Opt-in only.
+            sep_topk: std::env::var("INK_FUSE_TOPK").is_err(), sep_norm: std::env::var("INK_FUSE_NORM").is_err(), // non-tensor GEMM variant: 1 = original 64x32, 2 = 64x32 blocked tiles, 3 = 64x64 blocked tiles (default)
+            gemm_v: std::env::var("INK_GEMM").ok().and_then(|v| v.parse().ok()).unwrap_or(3),
+            moe_v: std::env::var("INK_MOE_GEMM").ok().and_then(|v| v.parse().ok()).unwrap_or(3),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
-            last_out: Default::default(), last_mid: Default::default(),
+            last_out: Default::default(), last_mid: Default::default(), probe: Default::default(),
             max_ctx, n_vocab,
         };
         let mut eng = eng;
@@ -1429,7 +1448,9 @@ impl Engine {
             e.end();
             cb.commit();
             cb.waitUntilCompleted();
-            if rep > 0 { best = best.max(bytes as f64 / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e9); }
+            wait_ok(&cb);
+            if rep > 0 { best = best.max(bytes as f64 / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e9);
+                         if std::env::var("INK_KB_US").is_ok() { eprintln!("  {which}: {:.1} us per layer call", (cb.GPUEndTime() - cb.GPUStartTime()) * 1e6 / (2 * N_PHYS) as f64); } }
         }
         best
     }
@@ -1514,6 +1535,19 @@ impl Engine {
 
     /// per-simdgroup tile benchmark: `nact` of `nsg` simdgroups per tile do the matmul. Returns TFLOPs over the ACTIVE tokens.
     /// tensor-unit ceiling probe (fp16 x fp16 from device memory, no weight staging): TFLOPs
+    /// dev: k_sgpeak (simdgroup-matrix ceilings): TFLOPs of the 64x64x32 tile k-steps, median of 7
+    pub fn kbench_sgpeak(&self, mode: u32, ntg: usize, iters: u32) -> f64 {
+        #[repr(C)] #[derive(Clone, Copy)] struct PeakArgs { iters: u32, mode: u32, pad: [u32; 2] }
+        let a = PeakArgs { iters, mode, pad: [0; 2] };
+        let mut ts: Vec<f64> = (0..7).map(|_| {
+            let cb = self.gpu.cmd(); let e = Enc::new(&cb); self.bind(&e);
+            e.pso(&self.gpu.pso("k_sgpeak")); e.bytes(&a, 5); e.dispatch((ntg, 1, 1), 128); e.end();
+            cb.commit(); cb.waitUntilCompleted(); cb.GPUEndTime() - cb.GPUStartTime()
+        }).collect();
+        ts.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        // per k-step of a 64x64 tile: 64*64*32 MACs
+        (ntg as f64 * iters as f64 * 64.0 * 64.0 * 32.0 * 2.0) / ts[3] / 1e12
+    }
     pub fn kbench_peak(&self, name: &str, nsg: usize, t: usize) -> f64 {
         self.ensure_batch(self.chunk);
         let b = self.ba.get();
@@ -1830,8 +1864,17 @@ impl Engine {
         }).collect();
         self.mv(e, C_CTRLD, &segs);
         let mut a = CtrlArgs { n_c: jobs.len() as u32, ..Default::default() };
-        for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; }
+        for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; if self.sep_norm { a.job[i].norm_w = -1; } }
         self.go(e, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
+        if self.sep_norm {
+            // RMSNorm of the controlled outputs from k_ctrl_apply's per-threadgroup partial sums (in place)
+            let mut na = NormArgs { n: 0, nparts: (E / 32) as u32, eps: 1e-6, tstride: 0, ..Default::default() };
+            for j in jobs.iter().filter(|j| j.norm_w >= 0) {
+                na.job[na.n as usize] = NormJob { in_off: j.res_out, out_off: j.res_out, w_off: j.norm_w as u32, ss_off: j.ss_off };
+                na.n += 1;
+            }
+            if na.n > 0 { self.go(e, C_CTRLN, "k_norm", &na, (na.n as usize, 1, 1), 256); }
+        }
     }
 
     /// Encode one full decode step for token at `pos` (input token read from toks[pos]).
@@ -2091,7 +2134,7 @@ impl Engine {
             self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
             self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
         }
-        self.last_out.set(out); self.last_mid.set(mid);
+        self.last_out.set(out); self.last_mid.set(mid); self.probe.set(Arena::vec(out));
         out
     }
 
@@ -2100,7 +2143,9 @@ impl Engine {
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
-        self.go(e, cls, if self.tensor { "k_gemm_t" } else { "k_gemm" }, &a, (tiles as usize, t.div_ceil(32), 1), 128);
+        let (name, tn, nth) = if self.tensor { ("k_gemm_t", 32, 128) } else {
+            match self.gemm_v { 1 => ("k_gemm", 32, 128), 2 => ("k_gemm2", 32, 128), 3 => ("k_gemm3", 64, 128), 4 => ("k_gemm4", 128, 256), _ => ("k_gemm5", 64, 128) } };
+        self.go(e, cls, name, &a, (tiles as usize, t.div_ceil(tn), 1), nth);
     }
     /// batched loop controllers as GEMMs: g = D.[u^;m^] (split-input GEMM over the mix kernel's normalized copies),
     /// gain/forget pre-activations = G.g, F.g (K=64 GEMM), then a fused apply + RMSNorm per token
@@ -2183,6 +2228,7 @@ impl Engine {
         assert!(t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
         let e = Enc::new(cb);
         self.bind(&e);
+        self.done.set(0);
         let b = self.ba.get();
         let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
                              norm_off: self.tok_norm, out0: b.vec(0), out1: b.vec(0), tok_index: p0 as u32, eps: self.eps };
@@ -2204,7 +2250,7 @@ impl Engine {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END { cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0); }
-            bank = (blocks[prelude_blocks.len() + 1], cur);
+            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
         }
         for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
         if logits {
@@ -2228,6 +2274,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn layer_b(&self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
                msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize) -> usize {
+        if self.done.get() >= self.stop.get() { return cur; }
+        self.done.set(self.done.get() + 1);
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
@@ -2373,7 +2421,8 @@ impl Engine {
             self.go(e, C_ATTN, "k_attn_h", &ah, (n.div_ceil(32), NH, 1), 256);
         }
         else if self.tensor { self.go(e, C_ATTN, "k_attn_bt", &aa, (t.div_ceil(32), NH, 1), 256); }
-        else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
+        else if std::env::var("INK_OLD_ATTN").is_ok() { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
+        else { self.go(e, C_ATTN, "k_attn_bs", &aa, (t.div_ceil(16), NKV, 1), 192); }
         // ---- output projection + post-conv (+ residual)
         if self.hgemm {
             if !hatt { self.tohalf(e, C_WO, b.attn_g, NH * HD, b.agh, NH * HD, NH * HD, t, None); e.barrier(); }
@@ -2420,7 +2469,7 @@ impl Engine {
         else { self.gemm(e, C_ROUTER, &[rs], n); }
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
-        let tile = 32usize;
+        let tile = match (self.tensor, self.moe_v) { (true, _) | (_, 1) | (_, 2) => 32usize, (_, 4) => 128, _ => 64 };
         if self.hgemm {
             let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind, gu_y: (FF / 32) as u32,
                                   dn_y: (E / 64) as u32, tiles_off: b.tl, pad: [0; 2] };
@@ -2435,7 +2484,8 @@ impl Engine {
             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
             out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
-        let mg = if self.tensor { "k_moe_gemm_t" } else { "k_moe_gemm" };
+        let (mg, mth) = if self.tensor { ("k_moe_gemm_t", 128) } else {
+            match self.moe_v { 1 => ("k_moe_gemm", 128), 2 => ("k_moe_gemm2", 128), 3 => ("k_moe_gemm3", 128), 4 => ("k_moe_gemm4", 256), _ => ("k_moe_gemm5", 128) } };
         if self.hgemm {
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
@@ -2484,13 +2534,13 @@ impl Engine {
                 e.barrier();
             }
         } else {
-        self.go(e, C_GU, mg, &gu, (FF / 32, max_tiles, 1), 128);
+        self.go(e, C_GU, mg, &gu, (FF / 32, max_tiles, 1), mth);
         let dn = MoeGemmArgs {
             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
             wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
-        self.go(e, C_DOWN, mg, &dn, (E / 64, max_tiles, 1), 128);
+        self.go(e, C_DOWN, mg, &dn, (E / 64, max_tiles, 1), mth);
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: sh(b.ffn_y, E) };
         if self.hgemm {
@@ -2509,6 +2559,7 @@ impl Engine {
         self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
         let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        self.probe.set(sh(vo(out), E));
         out
     }
 }

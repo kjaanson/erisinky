@@ -122,8 +122,9 @@ inline void dot_q4k(device const uchar * const * w, int nb, device const float *
         for (short row = 0; row < NR; ++row) {
             device const block_q4_K * b = (device const block_q4_K *) w[row] + ib;
             device const ushort * sc = (device const ushort *) b->scales + iq;
-            device const ushort * q1 = (device const ushort *) b->qs + 16 * iq + 4 * ir;
-            device const ushort * q2 = q1 + 32;
+            // 8-byte vector loads of this lane's 16 quants (q1 and q2 are 8-byte aligned: blocks are 144 bytes, qs at +16)
+            const ushort4 q1 = *(device const ushort4 *) ((device const ushort *) b->qs + 16 * iq + 4 * ir);
+            const ushort4 q2 = *(device const ushort4 *) ((device const ushort *) b->qs + 16 * iq + 4 * ir + 32);
             ushort sc16[4];
             thread const uchar * sc8 = (thread const uchar *) sc16;
             sc16[0] = sc[0] & 0x3f3f;
@@ -349,7 +350,7 @@ inline void topk_sg(device float * A, device const uchar * PB, uint logits_off, 
         wsum += pw;
     }
     if (lane < TOPK) {
-        A[sel_off + lane] = (float) myid;
+        A[sel_off + lane] = (float) min(myid, NEXP - 1);      // (NaN logits: never an out-of-range expert)
         A[sel_off + TOPK + lane] = myw / (wsum + 1e-20f) * wscale;
     }
 }
@@ -755,7 +756,7 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
         wsum += pw;
     }
     if (lane < TOPK) {
-        A[a.sel_off + lane] = (float) myid;
+        A[a.sel_off + lane] = (float) min(myid, NEXP - 1);
         A[a.sel_off + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
     }
 }
