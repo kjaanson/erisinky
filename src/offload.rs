@@ -1340,6 +1340,7 @@ fn encode_layer_post_moe(
                 aw_off: d.aw,
                 beta: eng.situ_beta,
                 lbeta: eng.situ_lbeta,
+                scale_off: 0, pad: 0,
             };
             e.pso(&eng.gpu.pso(name));
             e.bytes(&g, 5);
@@ -1367,6 +1368,7 @@ fn encode_layer_post_moe(
                 aw_off: 0,
                 beta: 0.0,
                 lbeta: 0.0,
+                scale_off: 0, pad: 0,
             };
             e.pso(&eng.gpu.pso(name));
             e.bytes(&dn, 5);
@@ -2802,6 +2804,7 @@ fn format_ram_tag(r: RamStats) -> String {
 /// 6. Bit-exactness verification (`B = 8` offloaded vs resident `BatchEngine`, run last so resident never pollutes `mincore`!).
 pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
     assert!(eng.quad_tensor(), "disk expert offloader requires the M5 fp16 tensor path (hgemm); not ported to the Apple7-9 pair accumulator layout");
+    assert!(!eng.nvfp4, "the expert offloader does not support NVFP4 experts (use a Q4_K_M model)");
 
     let policies: Vec<OffloadPolicy> = match policy.trim().to_ascii_lowercase().as_str() {
         "" | "all" | "sweep" | "auto" => vec![OffloadPolicy::PreludeCoda, OffloadPolicy::All24],

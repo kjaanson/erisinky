@@ -447,6 +447,7 @@ impl<'a> BatchEngine<'a> {
         init_swa_pages: usize, init_full_pages: usize, need_slice: bool, max_mem_bytes: usize,
     ) -> Result<BatchEngine<'a>, String> {
         assert!(eng.quad_tensor(), "batched engine requires the M5 fp16 tensor path (hgemm); not ported to the Apple7-9 pair accumulator layout");
+        assert!(!eng.nvfp4, "the batched engine does not support NVFP4 experts (use a Q4_K_M model)");
         let max_batch = max_batch.max(1);
         let max_full_blks = max_ctx.div_ceil(KV_BLK).max(1);
         let da = DecodeArena::new(max_batch, eng.n_vocab, need_slice, false);
@@ -744,7 +745,7 @@ impl<'a> BatchEngine<'a> {
                 let g = MoeGemmHArgs {
                     w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                     wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
-                    out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
+                    out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta, scale_off: 0, pad: 0,
                 };
                 e.pso(&self.eng.gpu.pso(name));
                 e.bytes(&g, 5);
@@ -757,7 +758,7 @@ impl<'a> BatchEngine<'a> {
                 let dn = MoeGemmHArgs {
                     w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                     wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
-                    out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
+                    out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0, scale_off: 0, pad: 0,
                 };
                 e.pso(&self.eng.gpu.pso(name));
                 e.bytes(&dn, 5);

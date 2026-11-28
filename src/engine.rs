@@ -234,7 +234,7 @@ pub(crate) struct MoeArgs {
     pub act_off: u32, pub wscale: f32, pub beta: f32, pub lbeta: f32,
     pub dn_lo: u32, pub dn_hi: u32, pub dn_expert_bytes: u32, pub dn_row_bytes: u32,
     pub dn_type: u32, pub out_off: u32, pub res_off: i32, pub cs_off: u32,
-    pub convw_off: u32, pub pad: [u32; 3],
+    pub convw_off: u32, pub gu_type: u32, pub gu_scale: u32, pub dn_scale: u32,
 }
 
 // ---- prefill arg structs (mirror prefill.metal)
@@ -250,6 +250,8 @@ pub(crate) struct GemmHArgs { pub nseg: u32, pub t: u32, pub pad: [u32; 2], pub 
 pub(crate) struct MoeGemmHArgs {
     pub w_lo: u32, pub w_hi: u32, pub expert_bytes: u32, pub row_bytes: u32, pub wtype: u32, pub nrows: u32, pub k: u32, pub xh_off: u32,
     pub tiles_off: u32, pub ntiles_off: u32, pub out_off: u32, pub ldo: u32, pub situ: u32, pub aw_off: u32, pub beta: f32, pub lbeta: f32,
+    /// NVFP4 experts: per-expert f32 output scales (PB offset), 0 otherwise
+    pub scale_off: u32, pub pad: u32,
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct CtrlBJob { pub u_off: u32, pub m_off: u32, pub g_off: u32, pub f_off: u32, pub out_off: u32, pub norm_w: u32, pub h_off: i32, pub nof32: u32 }
@@ -367,6 +369,8 @@ pub struct Layer {
     pub k_conv_t: u32, pub v_conv_t: u32, pub attn_post_conv_t: u32, pub ffn_post_conv_t: u32,
     pub router: u32, pub exp_bias: u32,
     pub gu: QW, pub dn: QW,
+    /// NVFP4 experts: per-expert f32 output scales (offsets into the param buffer), 0 otherwise
+    pub gu_scale: u32, pub dn_scale: u32,
 }
 
 pub struct LoopW { pub msg_query: u32, pub down: [u32; 4], pub gain: [u32; 4], pub forget: [u32; 4] }
@@ -487,7 +491,9 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, pub accum_layout: AccumLayout, sep_comb: bool, pub(crate) sep_topk: bool,
+    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, pub accum_layout: AccumLayout,
+    /// some experts are NVFP4: only the decode kernels and the register-epilogue (hgemm) MoE GEMM apply their scales
+    pub nvfp4: bool, sep_comb: bool, pub(crate) sep_topk: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -559,10 +565,15 @@ impl Engine {
                 exp_bias: pb.f32(&g, &n("exp_probs_b.bias")),
                 gu: qw(&g, &n("ffn_gate_up_exps.weight")),
                 dn: qw(&g, &n("ffn_down_exps.weight")),
+                gu_scale: if g.opt(&n("ffn_gate_up_exps.scale")).is_some() { pb.f32(&g, &n("ffn_gate_up_exps.scale")) } else { 0 },
+                dn_scale: if g.opt(&n("ffn_down_exps.scale")).is_some() { pb.f32(&g, &n("ffn_down_exps.scale")) } else { 0 },
             };
             assert!(layer.swa == (layer.attn_norm >= 0));
-            assert_eq!(layer.gu.ty, T_Q4_K);
-            assert!(layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0, "down type {}", type_name(layer.dn.ty));
+            assert!(layer.gu.ty == T_Q4_K || layer.gu.ty == T_NVFP4, "gate_up type {}", type_name(layer.gu.ty));
+            assert!(layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0 || layer.dn.ty == T_NVFP4, "down type {}", type_name(layer.dn.ty));
+            // NVFP4 experts (the model's native format) carry a per-expert output scale
+            assert!(layer.gu.ty != T_NVFP4 || layer.gu_scale != 0, "NVFP4 gate_up without scale");
+            assert!(layer.dn.ty != T_NVFP4 || layer.dn_scale != 0, "NVFP4 down without scale");
             for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] { assert_eq!(w.ty, T_Q4_K); }
             assert!(layer.wv.ty == T_Q4_K || layer.wv.ty == T_Q6_K);
             layers.push(layer);
@@ -598,6 +609,7 @@ impl Engine {
 
         let max_split = MAX_SPLIT;
         let ar = Arena::new(max_split, n_vocab_pad);
+        let has_nvfp4 = layers.iter().any(|l| l.gu.ty == T_NVFP4 || l.dn.ty == T_NVFP4);
         let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).min(max_ctx);
         assert!(chunk % 32 == 0 && chunk <= 4096);
         assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
@@ -646,6 +658,7 @@ impl Engine {
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             accum_layout: AccumLayout::Unsupported,
+            nvfp4: has_nvfp4,
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
@@ -662,6 +675,7 @@ impl Engine {
                 eng.hgemm = false;
             }
         }
+        assert!(!eng.nvfp4 || eng.hgemm, "NVFP4 experts need the fp16 tensor path with register epilogues (the other prefill GEMMs do not apply their scales)");
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
         eng
     }
@@ -1490,7 +1504,8 @@ impl Engine {
                     let ma = MoeArgs { sel_off: sel, x_off: Arena::vec(1), act_off: ar.act, out_off: Arena::vec(2), res_off: Arena::vec(3) as i32,
                         gu_lo: ld.gu.off as u32, gu_hi: (ld.gu.off >> 32) as u32, gu_expert_bytes: ld.gu.expert_bytes as u32, gu_row_bytes: ld.gu.row_bytes,
                         dn_lo: ld.dn.off as u32, dn_hi: (ld.dn.off >> 32) as u32, dn_expert_bytes: ld.dn.expert_bytes as u32, dn_row_bytes: ld.dn.row_bytes,
-                        dn_type: ld.dn.ty, beta: 4.0, lbeta: 25.0, cs_off: 0, convw_off: ld.ffn_post_conv, ..Default::default() };
+                        dn_type: ld.dn.ty, beta: 4.0, lbeta: 25.0, cs_off: 0, convw_off: ld.ffn_post_conv,
+                        gu_type: ld.gu.ty, gu_scale: ld.gu_scale, dn_scale: ld.dn_scale, ..Default::default() };
                     e.pso(&self.gpu.pso(which));
                     e.bytes(&ma, 5);
                     e.dispatch((grid.0, grid.1, 1), tgs);
@@ -1565,11 +1580,11 @@ impl Engine {
                         let g = if which == 0 { MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta, scale_off: 0, pad: 0,
                         } } else { MoeGemmHArgs {
                             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                             wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
+                            out_off: b.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0, scale_off: 0, pad: 0,
                         } };
                         e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + which * 4 * NTC + c * 4) * 4, *tg);
@@ -2137,7 +2152,7 @@ impl Engine {
             act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
             dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
             dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
-            convw_off: l.ffn_post_conv, pad: [0; 3],
+            convw_off: l.ffn_post_conv, gu_type: l.gu.ty, gu_scale: l.gu_scale, dn_scale: l.dn_scale,
         };
         // ---- experts
         let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
@@ -2525,7 +2540,7 @@ impl Engine {
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta, scale_off: l.gu_scale, pad: 0,
                         };
                         p.encode_moe_gu_pf_lora(self, e, ip, &g, lora_names[c], (b.ind as usize + c * 4) * 4, *tg, b.plora_tmp);
                     }
@@ -2535,7 +2550,7 @@ impl Engine {
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta, scale_off: l.gu_scale, pad: 0,
                         };
                         e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
@@ -2548,7 +2563,7 @@ impl Engine {
                     let d = MoeGemmHArgs {
                         w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                         wtype: l.dn.ty, nrows: es, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                        out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
+                        out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0, scale_off: l.dn_scale, pad: 0,
                     };
                     e.pso(&self.gpu.pso(name)); e.bytes(&d, 5);
                     e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC + c * 4) * 4, *tg);
@@ -2896,7 +2911,7 @@ mod accum_layout_tests {
                     w_lo: 0, w_hi: 0, expert_bytes: exp_bytes as u32, row_bytes: row_bytes as u32,
                     wtype: 30, nrows: (2 * FF) as u32, k: k as u32, xh_off,
                     tiles_off: th_off, ntiles_off: nth_off, out_off: ogot_off, ldo,
-                    situ, aw_off, beta: 2.0, lbeta: 4.0,
+                    situ, aw_off, beta: 2.0, lbeta: 4.0, scale_off: 0, pad: 0,
                 };
                 let cb = gpu.cmd();
                 let e = Enc::new(&cb);
