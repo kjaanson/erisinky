@@ -1113,6 +1113,7 @@ const META_KVW_OFF: u32 = 32;
 
 impl<'a> MsEngine<'a> {
     pub fn new(eng: &'a Engine, adapter: MsAdapter, max_kv: usize) -> MsEngine<'a> {
+        assert!(!eng.hgemm || eng.quad_tensor(), "multi-stream kernels are written for the M5 quad accumulator layout; not ported to the Apple7-9 pair layout");
         let max_kv = max_kv.clamp(512, 8192);
         let init_cap = 512usize.min(max_kv);
         let n_swa = eng.slot_kind.iter().filter(|k| k.0).count();

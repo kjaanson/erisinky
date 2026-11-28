@@ -446,7 +446,7 @@ impl<'a> BatchEngine<'a> {
         eng: &'a Engine, max_batch: usize, max_ctx: usize,
         init_swa_pages: usize, init_full_pages: usize, need_slice: bool, max_mem_bytes: usize,
     ) -> Result<BatchEngine<'a>, String> {
-        assert!(eng.hgemm, "batched engine requires the M5 fp16 tensor path (hgemm)");
+        assert!(eng.quad_tensor(), "batched engine requires the M5 fp16 tensor path (hgemm); not ported to the Apple7-9 pair accumulator layout");
         let max_batch = max_batch.max(1);
         let max_full_blks = max_ctx.div_ceil(KV_BLK).max(1);
         let da = DecodeArena::new(max_batch, eng.n_vocab, need_slice, false);

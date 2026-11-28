@@ -506,6 +506,7 @@ pub(crate) struct LinSpec {
 
 impl PersonaHook {
     pub fn new(eng: &Engine, ad0: PersonaAdapter, ad1: PersonaAdapter) -> Self {
+        assert!(!eng.hgemm || eng.quad_tensor(), "persona LoRA prefill kernels are written for the M5 quad accumulator layout; not ported to the Apple7-9 pair layout");
         let pb_len = eng.pb.length();
         let pb_live = eng.gpu.buffer(pb_len);
         unsafe {

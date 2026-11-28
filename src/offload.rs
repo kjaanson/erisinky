@@ -2801,7 +2801,7 @@ fn format_ram_tag(r: RamStats) -> String {
 /// 5. Mode C Layer-Pipelined Macro-Batching sweep (`B_macro = 512, 1024, 2048, 4096`, `B_micro = 256`).
 /// 6. Bit-exactness verification (`B = 8` offloaded vs resident `BatchEngine`, run last so resident never pollutes `mincore`!).
 pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
-    assert!(eng.hgemm, "disk expert offloader requires the M5 fp16 tensor path (hgemm)");
+    assert!(eng.quad_tensor(), "disk expert offloader requires the M5 fp16 tensor path (hgemm); not ported to the Apple7-9 pair accumulator layout");
 
     let policies: Vec<OffloadPolicy> = match policy.trim().to_ascii_lowercase().as_str() {
         "" | "all" | "sweep" | "auto" => vec![OffloadPolicy::PreludeCoda, OffloadPolicy::All24],

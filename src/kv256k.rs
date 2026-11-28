@@ -1031,7 +1031,7 @@ impl MoEOptBench {
 /// Directly benchmark 6-class MoE router (`k_moe_route6` + `k_moe_dir_gu/dn_dyn4/8` + `k_moe_sg1/2/4/8`)
 /// + FP16 `CS_POOL` vs baseline 4-class MoE (`k_moe_route4` + FP32 `CS_POOL`) across `batches`.
 pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64>) {
-    assert!(eng.hgemm, "run_bench_moe_opt requires M5 fp16 tensor path (hgemm)");
+    assert!(eng.quad_tensor(), "run_bench_moe_opt requires M5 fp16 tensor path (hgemm); not ported to the Apple7-9 pair accumulator layout");
     let max_mem = BatchEngine::safe_mem_limit(eng, max_mem_gb);
     let ctx_pos = 63usize; // 2 pages/seq (keeps focus sharply on MoE + FP16 CS, tiny KV RAM!)
     let full_pt_stride = 4usize;
@@ -2329,7 +2329,7 @@ impl<'a> Kv256kPool<'a> {
     }
 
     pub fn try_new(eng: &'a Engine, mut cfg: Kv256kConfig) -> Result<Self, String> {
-        assert!(eng.hgemm, "Kv256kPool requires M5 fp16 tensor path");
+        assert!(eng.quad_tensor(), "Kv256kPool requires M5 fp16 tensor path; not ported to the Apple7-9 pair accumulator layout");
         assert!(cfg.page_toks == 64 || cfg.page_toks == 128, "page_toks must be 64 or 128");
         assert!(matches!(cfg.kv_bits, 4 | 3 | 33 | 2), "kv_bits must be 4, 3 (K3V2), 33 (KV3), or 2");
         cfg.max_active_batch = cfg.max_active_batch.max(1);
@@ -4879,7 +4879,7 @@ pub fn run_bench_256k(
     eng: &Engine, tk: &Tokenizer, n_instances: usize, ctx_len: usize,
     top_k_pages: usize, kv_bits: u32, max_mem_gb: Option<f64>,
 ) {
-    assert!(eng.hgemm, "run_bench_256k requires M5 fp16 tensor path");
+    assert!(eng.quad_tensor(), "run_bench_256k requires M5 fp16 tensor path; not ported to the Apple7-9 pair accumulator layout");
     let kv_bits = match kv_bits {
         4 | 3 | 33 | 2 => kv_bits,
         _ => 3, // default to winning WHT-K3V2 recipe

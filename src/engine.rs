@@ -1341,6 +1341,9 @@ impl Engine {
         if sg_lay == att_lay { sg_lay } else { AccumLayout::Unsupported }
     }
     #[inline] fn is_pair(&self) -> bool { self.accum_layout == AccumLayout::Pair }
+    /// the M5 tensor path (quad accumulator layout): what the batch engine, Kv256kPool, the offloader and multi-stream
+    /// kernels are written for (their register epilogues are not ported to the pair layout)
+    pub fn quad_tensor(&self) -> bool { self.hgemm && self.accum_layout == AccumLayout::Quad }
     #[inline] fn moe_cls(&self) -> &'static [(&'static str, usize, usize); NTC] {
         if self.is_pair() { &MOE_CLS_P } else { &MOE_CLS }
     }
