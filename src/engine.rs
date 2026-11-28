@@ -1850,8 +1850,12 @@ impl Engine {
         }
         self.go(e, cls, "k_mv", &a, (tg as usize, 1, 1), 128);
     }
-    fn mix(&self, e: &Enc, cls: u32, jobs: &[MixJob]) { self.mix_t(e, cls, jobs, 1); }
-    fn mix_t(&self, e: &Enc, cls: u32, jobs: &[MixJob], t: usize) {
+    /// decode: one token, the decode arena's layout
+    fn mix(&self, e: &Enc, cls: u32, jobs: &[MixJob]) { self.mix_impl(e, cls, jobs, 1, false); }
+    /// prefill: `t` tokens in the batch arena's layout. A batch of one token is still a batch (upstream PR #2): it runs
+    /// through `k_mix_b_*` too, so a 1-token prefill gives the same bits as that token inside a larger batch.
+    fn mix_t(&self, e: &Enc, cls: u32, jobs: &[MixJob], t: usize) { self.mix_impl(e, cls, jobs, t, true); }
+    fn mix_impl(&self, e: &Enc, cls: u32, jobs: &[MixJob], t: usize, batch: bool) {
         if self.skip.get() & (1 << cls) != 0 { return; }
         // `k_mix` (decode) only writes fp32 outputs; fp16 prefill jobs (`hout` / `hcopy` / `nof32`)
         // must always run through `k_mix_b_*`, even for single-token chunks (`t == 1`).
@@ -1860,7 +1864,7 @@ impl Engine {
                 || j.hout.iter().any(|&h| h >= 0)
                 || j.hcopy.iter().flatten().any(|&h| h >= 0)
         });
-        if (t > 1 && std::env::var("INK_OLD_MIXB").is_err()) || need_fp16 {
+        if (batch && std::env::var("INK_OLD_MIXB").is_err()) || need_fp16 {
             // independent jobs run concurrently (no barrier between them)
             for j in jobs {
                 let j = MixJob { ntok: t as u32, ..*j };
