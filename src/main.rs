@@ -1,5 +1,6 @@
 use inkling::batch::{self, BatchEngine, SampleCfg};
 use inkling::engine::{self, Engine};
+use inkling::{imageio, vision};
 use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
@@ -28,6 +29,8 @@ commands:
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
+  check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits, tools/ref_vision:
+                    with --mmproj also the image embeddings; --image FILE decodes the image instead of using llama.cpp's pixels)
 
 options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
@@ -56,7 +59,11 @@ options:
                     temporary file and is read back for every token (slower generation)
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
-  --raw             do not apply the chat template; print special tokens";
+  --raw             do not apply the chat template; print special tokens
+  --mmproj PATH     vision projector GGUF (LM Studio's mmproj-Inkling-2-Mini-BF16.gguf): enables images
+  --image FILE      attach an image (run/chat; repeatable; PNG, JPEG, HEIC, WebP, ...). In chat: /image FILE
+  --image-tokens N  scale larger images down to at most N tokens, one per 40x40 pixels (default 1600, max 4096)";
+
 
 struct Opts {
     model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
@@ -66,6 +73,7 @@ struct Opts {
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
+    mmproj: String, images: Vec<String>, image_tokens: usize,
 }
 
 fn parse() -> (String, Opts) {
@@ -82,7 +90,8 @@ fn parse() -> (String, Opts) {
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
-                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64 };
+                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
+                       mmproj: String::new(), images: Vec::new(), image_tokens: 1600 };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -124,6 +133,9 @@ fn parse() -> (String, Opts) {
             "--greedy" => { o.temp = 0.0; o.temp_set = true; }
             "--hide-thinking" => o.hide_thinking = true,
             "--ref" => o.reference = v(),
+            "--mmproj" => o.mmproj = v(),
+            "--image" => o.images.push(v()),
+            "--image-tokens" => o.image_tokens = v().parse::<usize>().unwrap().clamp(1, vision::MAX_TOKENS),
             "-q" => o.quiet = true,
             "--stop" => o.stop = v().parse().unwrap(),
             "-h" | "--help" => { println!("{USAGE}"); std::process::exit(0) }
@@ -143,12 +155,33 @@ fn effort_str(e: &str) -> String {
     if v == 0.0 { "0".into() } else { format!("{v}") }
 }
 
-fn first_turn(o: &Opts, user: &str) -> String {
+fn first_turn(o: &Opts, user: &str, n_images: usize) -> String {
     let mut s = String::new();
     if !o.system.is_empty() { s += &format!("<|message_system|><|content_text|>{}<|end_message|>", o.system); }
     s += &format!("<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>", effort_str(&o.effort));
-    s += &format!("<|message_user|><|content_text|>{user}<|end_message|>");
+    s += &user_turn(user, n_images);
     s
+}
+
+/// a user message: images first (each its own block, as the chat template renders image parts), then the text
+fn user_turn(user: &str, n_images: usize) -> String {
+    "<|message_user|><|content_image|><|unused_200054|><|end_message|>".repeat(n_images) + &format!("<|message_user|><|content_text|>{user}<|end_message|>")
+}
+
+/// --mmproj: the vision encoder (None without it)
+fn load_vision(o: &Opts, eng: &Engine) -> Option<vision::Vision> {
+    if o.mmproj.is_empty() { if !o.images.is_empty() { eprintln!("--image needs --mmproj (the vision projector GGUF)"); std::process::exit(2); } return None; }
+    Some(vision::Vision::load(eng, &o.mmproj))
+}
+
+/// decode an image file, scale it to at most `max_tokens` rows, encode it
+fn image_rows(vis: &vision::Vision, eng: &Engine, path: &str, max_tokens: usize) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let im = imageio::decode(&bytes, |w, h| vision::fit(w, h, max_tokens)).map_err(|e| format!("{path}: {e}"))?;
+    let t = std::time::Instant::now();
+    let rows = vis.encode_rgb(eng, &im.px, im.w, im.h);
+    eprintln!("[inkling] image {path}: {}x{} -> {} tokens, encoded in {:.2}s", im.w, im.h, rows.len() / engine::E, t.elapsed().as_secs_f64());
+    Ok(rows)
 }
 
 fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
@@ -157,12 +190,15 @@ fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let tk = Tokenizer::load(&eng.g);
     if std::env::var("INK_KV_PREALLOC").is_ok() { eng.reserve(o.ctx, false); }     // dev: no cache growth (to compare against)
+    let vis = load_vision(o, &eng);
+    let images: Vec<Vec<f32>> = o.images.iter().map(|f| image_rows(vis.as_ref().unwrap(), &eng, f, o.image_tokens).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) })).collect();
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
-    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt, images.len()) };
     let toks = tk.encode(&text, true);
-    eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
-    let first = sess.prefill(&toks);
+    let n = toks.len() + images.iter().map(|r| r.len() / engine::E - 1).sum::<usize>();
+    eng.prepare(n, n);       // working memory for this prompt, mapped before the prefill starts
+    let first = sess.prefill_images(&toks, &images);
     let mut out = std::io::stdout();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
     sess.generate(first, o.n, &mut sampler, |t| { if !o.quiet { r.push(&tk, t, &mut out); } true });
@@ -180,8 +216,12 @@ fn chat(o: &Opts) {
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
-    eprintln!("[inkling] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.",
-              o.effort, if sampler.greedy() { "greedy".to_string() } else { format!("temp {}", o.temp) });
+    let vis = load_vision(o, &eng);
+    let mut pending: Vec<Vec<f32>> = Vec::new();
+    for f in &o.images { pending.push(image_rows(vis.as_ref().unwrap(), &eng, f, o.image_tokens).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) })); }
+    eprintln!("[inkling] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context{}.",
+              o.effort, if sampler.greedy() { "greedy".to_string() } else { format!("temp {}", o.temp) },
+              if vis.is_some() { ", /image FILE to attach an image" } else { "" });
     let mut turn = 0;
     loop {
         print!("\n\x1b[1m> \x1b[0m"); out.flush().ok();
@@ -189,13 +229,22 @@ fn chat(o: &Opts) {
         if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 { break; }
         let line = line.trim_end_matches(['\n', '\r']).to_string();
         if line.trim().is_empty() { break; }
-        if line.trim() == "/reset" { sess = Session::new(&eng, &tk); turn = 0; eprintln!("[context cleared]"); continue; }
-        let text = if turn == 0 { first_turn(o, &line) } else { format!("<|message_user|><|content_text|>{line}<|end_message|>") };
+        if line.trim() == "/reset" { sess = Session::new(&eng, &tk); turn = 0; pending.clear(); eprintln!("[context cleared]"); continue; }
+        if let Some(path) = line.trim().strip_prefix("/image ") {
+            match vis.as_ref().ok_or("start chat with --mmproj FILE to use images".to_string()).and_then(|v| image_rows(v, &eng, path.trim(), o.image_tokens)) {
+                Ok(r) => { pending.push(r); eprintln!("[image attached to your next message]"); }
+                Err(e) => eprintln!("[{e}]"),
+            }
+            continue;
+        }
+        let images = std::mem::take(&mut pending);
+        let text = if turn == 0 { first_turn(o, &line, images.len()) } else { user_turn(&line, images.len()) };
         turn += 1;
         let before = sess.stats;
         let toks = tk.encode(&text, true);
-        if sess.ctx_left() < toks.len() + 64 { eprintln!("[context full: /reset]"); continue; }
-        let first = sess.prefill(&toks);
+        let n_in = toks.len() + images.iter().map(|r| r.len() / engine::E - 1).sum::<usize>();
+        if sess.ctx_left() < n_in + 64 { eprintln!("[context full: /reset]"); continue; }
+        let first = sess.prefill_images(&toks, &images);
         let mut r = Renderer::new(!o.hide_thinking, o.raw);
         let max = o.n.min(sess.ctx_left().saturating_sub(4));
         sess.generate(first, max, &mut sampler, |t| { r.push(&tk, t, &mut out); true });
@@ -213,7 +262,7 @@ fn bench(o: &Opts) {
     if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
     let tk = Tokenizer::load(&eng.g);
     let n = if o.n_set { o.n } else { 128 };
-    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt, 0) };
     let toks = tk.encode(&text, true);
     let mut sampler = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
     // warm-up pass (pipelines, page mappings)
@@ -245,7 +294,9 @@ fn kv_note(eng: &Engine, n: usize) -> String {
 fn check(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
-    let toks: Vec<u32> = std::fs::read_to_string(format!("{}.tokens", o.reference)).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
+    // ids; -(r+1) = row r of the reference's image embeddings (FILE.embd, from tools/ref_vision.cpp)
+    let ids: Vec<i64> = std::fs::read_to_string(format!("{}.tokens", o.reference)).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
+    let toks: Vec<u32> = ids.iter().map(|&t| t.max(0) as u32).collect();
     let raw = std::fs::read(format!("{}.logits", o.reference)).unwrap();
     let nv = eng.n_vocab;
     let reflog: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -254,6 +305,57 @@ fn check(o: &Opts) {
     let first_ref = toks.len() - reflog.len() / nv;
     eng.reset();
     eng.set_tokens(0, &toks);
+    eng.clear_embeddings();
+    if ids.iter().any(|&t| t < 0) {
+        let mut rows: Vec<f32> = std::fs::read(format!("{}.embd", o.reference)).expect("FILE.embd for image rows")
+            .chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        // --mmproj: encode the reference's images ourselves, compare with llama.cpp's rows, and run with ours
+        if !o.mmproj.is_empty() {
+            let vis = vision::Vision::load(&eng, &o.mmproj);
+            let mut ours = Vec::new();
+            for i in 0.. {
+                let Ok(meta) = std::fs::read_to_string(format!("{}.img{i}.meta", o.reference)) else { break };
+                let v: Vec<usize> = meta.split_whitespace().map(|x| x.parse().unwrap()).collect();
+                // --image FILE (one per reference image): decode it with ImageIO instead of using llama.cpp's pixels
+                let rgb = match o.images.get(i) {
+                    Some(f) => {
+                        let im = imageio::decode(&std::fs::read(f).expect("read image"), |_, _| None).expect("decode image");
+                        assert_eq!((im.w, im.h), (v[0], v[1]), "{f}: size differs from the reference");
+                        let r = std::fs::read(format!("{}.img{i}.rgb", o.reference)).unwrap();
+                        let diff = im.px.iter().zip(&r).filter(|(a, b)| a != b).count();
+                        let maxd = im.px.iter().zip(&r).map(|(&a, &b)| (a as i32 - b as i32).abs()).max().unwrap_or(0);
+                        eprintln!("{f}: ImageIO vs llama.cpp pixels: {diff} of {} bytes differ (max {maxd})", r.len());
+                        im.px
+                    }
+                    None => std::fs::read(format!("{}.img{i}.rgb", o.reference)).unwrap(),
+                };
+                assert!(vision::fit(v[0], v[1], vision::MAX_TOKENS).is_none(), "reference image was scaled by llama.cpp");
+                let t = std::time::Instant::now();
+                let e = vis.encode_rgb(&eng, &rgb, v[0], v[1]);
+                eprintln!("image {i}: {}x{} -> {} rows in {:.0} ms", v[0], v[1], e.len() / engine::E, t.elapsed().as_secs_f64() * 1e3);
+                assert_eq!(e.len() / engine::E, v[2]);
+                ours.extend(e);
+            }
+            assert_eq!(ours.len(), rows.len());
+            let (mut num, mut den, mut worst_cos) = (0f64, 0f64, 1f64);
+            for (a, b) in ours.chunks(engine::E).zip(rows.chunks(engine::E)) {
+                let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+                for (&x, &y) in a.iter().zip(b) { num += ((x - y) as f64).powi(2); den += (y as f64).powi(2); ab += x as f64 * y as f64; aa += (x as f64).powi(2); bb += (y as f64).powi(2); }
+                worst_cos = worst_cos.min(ab / (aa.sqrt() * bb.sqrt()));
+            }
+            eprintln!("embeddings vs reference: rel err {:.2e}, worst row cosine {:.6}", (num / den).sqrt(), worst_cos);
+            if std::env::var("INK_REF_EMBD").is_err() { rows = ours; }
+        }
+        let mut i = 0;
+        while i < ids.len() {
+            if ids[i] >= 0 { i += 1; continue; }
+            let j = (i..ids.len()).find(|&j| ids[j] >= 0).unwrap_or(ids.len());
+            let r0 = (-ids[i] - 1) as usize;
+            eng.set_embeddings(i, &rows[r0 * engine::E..(r0 + j - i) * engine::E]);
+            i = j;
+        }
+        eprintln!("image rows: {} positions from {}.embd", ids.iter().filter(|&&t| t < 0).count(), o.reference);
+    }
     // --pf N: prefill the first N tokens as one batch, then decode the rest one by one
     let pf: usize = std::env::var("INK_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut agree = 0;
@@ -434,7 +536,7 @@ fn prof_pf(o: &Opts) {
     eng.set_tokens(0, &(0..8192).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
     if o.prompt.len() > 500 {
         let tk = Tokenizer::load(&eng.g);
-        let pt = tk.encode(&first_turn(o, &o.prompt), true);
+        let pt = tk.encode(&first_turn(o, &o.prompt, 0), true);
         println!("using prompt ({} tokens)", pt.len());
         eng.set_tokens(0, &pt);
     }
@@ -478,7 +580,7 @@ fn routes(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let tk = Tokenizer::load(&eng.g);
-    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt, 0) };
     let prompt = tk.encode(&text, true);
     let mut sess = Session::new(&eng, &tk);
     let mut tok = sess.prefill(&prompt);
@@ -581,7 +683,7 @@ fn main() {
             eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
             eng.tail.set(false);
             let tk = Tokenizer::load(&eng.g);
-            let pt = tk.encode(&first_turn(&o, &o.prompt), true);
+            let pt = tk.encode(&first_turn(&o, &o.prompt, 0), true);
             let t = pt.len().min(eng.chunk);
             eng.reset();
             eng.set_tokens(0, &pt);
@@ -665,7 +767,7 @@ fn main() {
             let eng = Engine::load(&o.model, o.ctx);
             eng.tail.set(false);
             let tk = Tokenizer::load(&eng.g);
-            let pt = tk.encode(&first_turn(&o, &o.prompt), true);
+            let pt = tk.encode(&first_turn(&o, &o.prompt, 0), true);
             let (n, d) = (pt.len(), if o.n_set { o.n } else { 48 });
             eng.reset(); eng.reserve(n + d + 1, false); eng.ensure_batch(n.min(eng.chunk)); eng.qcap_alloc(n);
             eng.set_tokens(0, &pt);
@@ -716,7 +818,7 @@ fn main() {
             let eng = Engine::load(&o.model, o.ctx);
             eng.tail.set(false);
             let tk = Tokenizer::load(&eng.g);
-            let pt = tk.encode(&first_turn(&o, &o.prompt), true);
+            let pt = tk.encode(&first_turn(&o, &o.prompt, 0), true);
             let n = pt.len().min(eng.chunk);
             eng.reset(); eng.reserve(n + 1, false); eng.ensure_batch(n);
             eng.set_tokens(0, &pt);
@@ -730,7 +832,7 @@ fn main() {
             // dev: prefill the prompt and write the K/V payload to <ref>.swa / <ref>.full (to study its redundancy)
             let eng = Engine::load(&o.model, o.ctx);
             let tk = Tokenizer::load(&eng.g);
-            let pt = tk.encode(&first_turn(&o, &o.prompt), true);
+            let pt = tk.encode(&first_turn(&o, &o.prompt, 0), true);
             let mut sess = Session::new(&eng, &tk);
             sess.prefill(&pt);
             let (swa, full) = eng.kv_dump(pt.len());
@@ -835,7 +937,7 @@ fn run_batch(o: &Opts) {
         let lines: Vec<String> = std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
             .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
         let prompts: Vec<Vec<u32>> = lines.iter().map(|p| {
-            let text = if o.raw { p.clone() } else { first_turn(o, p) };
+            let text = if o.raw { p.clone() } else { first_turn(o, p, 0) };
             tk.encode(&text, true)
         }).collect();
         let max_p = prompts.iter().map(|p| p.len()).max().unwrap_or(64);
@@ -845,7 +947,7 @@ fn run_batch(o: &Opts) {
             .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
         be.generate_independent(&prompts, n, sample, tk.eos, true)
     } else {
-        let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+        let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt, 0) };
         let toks = tk.encode(&text, true);
         let init_full = b * n.div_ceil(batch::KV_BLK);
         let init_swa = b * n.div_ceil(batch::KV_BLK).min(batch::SWA_RING_BLKS);
@@ -881,7 +983,7 @@ fn bench_batch(o: &Opts) {
     let tk = Tokenizer::load(&eng.g);
     let n = if o.n_set { o.n } else { 64 };
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
-    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt, 0) };
     let base_toks = tk.encode(&text, true);
     let sizes: Vec<usize> = o.batch.split(',').map(|s| s.trim().parse().expect("batch size")).collect();
     let sample = if o.temp <= 0.0 || !std::env::args().any(|a| a == "--temp") { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };

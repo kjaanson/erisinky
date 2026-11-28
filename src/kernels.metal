@@ -228,14 +228,26 @@ inline void dot_bf16(device const uchar * const * w, int K, device const float *
 
 // ---------------------------------------------------------------------------------------------
 // embedding lookup (Q4_K row) + RMSNorm(token_embd_norm)
+// A negative id -(r+1) stands for row r of the external embeddings X (image embeddings from the vision encoder):
+// that row is copied as is, without the norm (as llama.cpp does for embedding inputs).
 
 struct EmbedArgs { uint emb_lo, emb_hi, row_bytes, norm_off, out0, out1, tok_index; float eps; };
 
 kernel void k_embed(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                    constant EmbedArgs & a [[buffer(5)]], device const int * toks [[buffer(6)]], uint tok [[threadgroup_position_in_grid]],
+                    constant EmbedArgs & a [[buffer(5)]], device const int * toks [[buffer(6)]], device const float * X [[buffer(12)]],
+                    uint tok [[threadgroup_position_in_grid]],
                     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float sh[32];
     const int t = toks[a.tok_index + tok];
+    if (t < 0) {                        // uniform over the threadgroup: no barrier is skipped by part of it
+        device const float * x = X + (ulong) (-(t + 1)) * E;
+        for (int k = 0; k < 9; k++) {
+            const int i = tid + k * 256;
+            A[a.out0 + tok * E + i] = x[i];
+            A[a.out1 + tok * E + i] = x[i];
+        }
+        return;
+    }
     const ulong off = (ulong(a.emb_hi) << 32 | a.emb_lo) + (ulong) t * a.row_bytes;
     device const block_q4_K * row = (device const block_q4_K *) (W + off);
     float v[9];
