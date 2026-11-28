@@ -66,6 +66,15 @@ impl Gpu {
     pub fn cmd(&self) -> CmdBuf { self.queue.commandBufferWithUnretainedReferences().expect("cmdbuf") }
 }
 
+/// Wait for a command buffer and fail loudly if the GPU reported an error (e.g. a page fault): a failed buffer leaves
+/// garbage in the activations and would otherwise surface much later as wrong tokens.
+pub fn wait_ok(cb: &CmdBuf) {
+    cb.waitUntilCompleted();
+    if let Some(e) = cb.error() {
+        panic!("GPU command buffer failed: {}", e.localizedDescription());
+    }
+}
+
 pub struct Enc {
     pub e: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
 }

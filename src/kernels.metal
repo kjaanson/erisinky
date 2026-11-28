@@ -349,7 +349,7 @@ inline void topk_sg(device float * A, device const uchar * PB, uint logits_off, 
         wsum += pw;
     }
     if (lane < TOPK) {
-        A[sel_off + lane] = (float) myid;
+        A[sel_off + lane] = (float) min(myid, NEXP - 1);      // (NaN logits: never an out-of-range expert)
         A[sel_off + TOPK + lane] = myw / (wsum + 1e-20f) * wscale;
     }
 }
@@ -755,7 +755,7 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
         wsum += pw;
     }
     if (lane < TOPK) {
-        A[a.sel_off + lane] = (float) myid;
+        A[a.sel_off + lane] = (float) min(myid, NEXP - 1);
         A[a.sel_off + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::gguf::*;
 use crate::metal::*;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
@@ -129,6 +129,11 @@ pub(crate) struct MvArgs { pub nseg: u32, pub eps: f32, pub post: u32, pub ctr: 
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct CtrlJob { pub u_off: u32, pub m_off: u32, pub d_off: u32, pub out_off: u32, pub gain_off: u32, pub forget_off: u32, pub res_out: u32, pub ss_off: u32, pub norm_w: i32, pub ctr: u32 }
+/// k_norm: RMSNorm from per-threadgroup partial sums of squares (mirror kernels.metal)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct NormJob { in_off: u32, out_off: u32, w_off: u32, ss_off: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct NormArgs { n: u32, nparts: u32, eps: f32, tstride: u32, job: [NormJob; 4] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct CtrlArgs { pub n_c: u32, pub tstride: u32, pub pad: [u32; 2], pub job: [CtrlJob; 4] }
 
@@ -409,7 +414,7 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool,
+    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool, sep_norm: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -520,6 +525,7 @@ impl Engine {
 
         let max_split = MAX_SPLIT;
         let ar = Arena::new(max_split, n_vocab_pad);
+        let fused_ok = gpu.dev.supportsFamily(objc2_metal::MTLGPUFamily::Apple10);
         let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).min(max_ctx);
         assert!(chunk % 32 == 0 && chunk <= 4096);
         assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
@@ -567,7 +573,13 @@ impl Engine {
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
-            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
+            // The fused "last threadgroup finishes the job" variants (router top-k in k_mv, RMSNorm in k_ctrl_apply) read the
+            // other threadgroups' plain device stores, which MSL only guarantees to be visible for coherent(device) memory.
+            // M5 shows the stores in practice; M1 reads stale data (garbage output). Pre-M5 GPUs therefore use separate
+            // kernels. INK_SEP_TOPK=1 / INK_SEP_NORM=1 force the separate kernels, INK_FUSE_TOPK=1 / INK_FUSE_NORM=1 the fused ones.
+            sep_comb: std::env::var("INK_FUSE_COMB").is_err(),
+            sep_topk: std::env::var("INK_SEP_TOPK").is_ok() || (!fused_ok && std::env::var("INK_FUSE_TOPK").is_err()),
+            sep_norm: std::env::var("INK_SEP_NORM").is_ok() || (!fused_ok && std::env::var("INK_FUSE_NORM").is_err()),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
@@ -1605,7 +1617,6 @@ impl Engine {
 
     /// dev: probe GPU memory limits and small/medium-batch MoE kernel efficiency (GB/s & TFLOPs)
     pub fn kbench_batch_probe(&self) {
-        use objc2_metal::MTLDevice;
         println!("GPU: {} | maxWorkingSet: {:.2} GiB | maxBufferLength: {:.2} GiB",
                  self.gpu.dev.name(),
                  self.gpu.dev.recommendedMaxWorkingSetSize() as f64 / (1u64 << 30) as f64,
@@ -1830,8 +1841,17 @@ impl Engine {
         }).collect();
         self.mv(e, C_CTRLD, &segs);
         let mut a = CtrlArgs { n_c: jobs.len() as u32, ..Default::default() };
-        for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; }
+        for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; if self.sep_norm { a.job[i].norm_w = -1; } }
         self.go(e, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
+        if self.sep_norm {
+            // RMSNorm of the controlled outputs from k_ctrl_apply's per-threadgroup partial sums (in place)
+            let mut na = NormArgs { n: 0, nparts: (E / 32) as u32, eps: 1e-6, tstride: 0, ..Default::default() };
+            for j in jobs.iter().filter(|j| j.norm_w >= 0) {
+                na.job[na.n as usize] = NormJob { in_off: j.res_out, out_off: j.res_out, w_off: j.norm_w as u32, ss_off: j.ss_off };
+                na.n += 1;
+            }
+            if na.n > 0 { self.go(e, C_CTRLN, "k_norm", &na, (na.n as usize, 1, 1), 256); }
+        }
     }
 
     /// Encode one full decode step for token at `pos` (input token read from toks[pos]).
