@@ -850,7 +850,7 @@ kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * 
 
 template <int NR>
 inline void down_rows(device const uchar * eb, uint row0, uint row_bytes, uint type, int b, thread const float4 * xv, float wk, thread float * acc,
-                      threadgroup const half2 * lut) {
+                      threadgroup const half2 * lut = nullptr) {   // lut: NVFP4 only (callers without one: Q8_0 / Q5_0 rows)
     for (int rr = 0; rr < NR; rr++) {
         device const uchar * rowp = eb + (ulong) (row0 + rr) * row_bytes;
         float sum = 0;

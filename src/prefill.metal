@@ -29,6 +29,9 @@ inline void deq16_q4k(device const uchar * row, uint k0, thread half * out) {
     o[3] = half4(fma(float4(nib4((v.w >> sh) & 0x0F0F0F0Fu)), df, -mf));
 }
 
+// EXP: expert weights only (Q4_K, NVFP4, Q8_0, Q5_0). The MoE GEMMs use it: on M1 the Q6_K / BF16 cases alone make
+// k_moe_gemm3 ~8% slower (codegen; experts are never Q6_K or BF16).
+template <bool EXP = false>
 inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * out) {
     if (wtype == 12) { deq16_q4k(row, k0, out); return; }
     if (wtype == T_NVFP4) {     // one sub-block; value * scale is exact in half (<= 4 + 3 significant bits, |w| <= 2688)
@@ -49,7 +52,7 @@ inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * o
         for (int i = 0; i < 4; i++) o[i] = half4(char4(q[i])) * d;
         return;
     }
-    if (wtype == 30) {          // BF16: the upper half of a float
+    if (!EXP && wtype == 30) {  // BF16: the upper half of a float
         device const packed_ushort4 * p = (device const packed_ushort4 *) ((device const ushort *) row + k0);
         thread half4 * o = (thread half4 *) out;
         for (int i = 0; i < 4; i++) o[i] = half4(as_type<float4>(uint4(ushort4(p[i])) << 16));
@@ -74,7 +77,17 @@ inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * o
         }
         return;
     }
-    if (wtype == 14) {          // Q6_K: vectorized 4-wide unpack (16 weights, bit-identical to scalar)
+    if (wtype == 12) {          // Q4_K
+        device const block_q4_K * b = (device const block_q4_K *) row + k0 / 256;
+        const uint w = k0 % 256, j = w / 32, hp = (w % 32) / 16;
+        float sc, m;
+        scale_min_k4(j, b->scales, sc, m);
+        const float d = float(b->d) * sc, dm = float(b->dmin) * m;
+        const uint4 q = *(device const uint4 *) (b->qs + (j / 2) * 32 + hp * 16);
+        const uint sh = (j & 1) * 4;
+        thread const uchar * qb = (thread const uchar *) &q;
+        for (int i = 0; i < 16; i++) out[i] = half(d * float((qb[i] >> sh) & 0xF) - dm);
+    } else if (!EXP && wtype == 14) {   // Q6_K: vectorized 4-wide unpack (16 weights, bit-identical to scalar)
         device const block_q6_K * b = (device const block_q6_K *) row + k0 / 256;
         const uint w = k0 % 256, n = w / 128, g = (w % 128) / 32, l0 = w % 32;
         const float df = float(b->d) * float(b->scales[8 * n + l0 / 16 + 2 * g]);
@@ -87,26 +100,6 @@ inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * o
             const int4 q = int4(((l4 >> s4) & 0xFu) | (((h4 >> s2) & 3u) << 4)) - 32;
             o[i] = half4(float4(q) * df);
         }
-        return;
-    }
-    if (wtype == 12) {          // Q4_K
-        device const block_q4_K * b = (device const block_q4_K *) row + k0 / 256;
-        const uint w = k0 % 256, j = w / 32, hp = (w % 32) / 16;
-        float sc, m;
-        scale_min_k4(j, b->scales, sc, m);
-        const float d = float(b->d) * sc, dm = float(b->dmin) * m;
-        const uint4 q = *(device const uint4 *) (b->qs + (j / 2) * 32 + hp * 16);
-        const uint sh = (j & 1) * 4;
-        thread const uchar * qb = (thread const uchar *) &q;
-        for (int i = 0; i < 16; i++) out[i] = half(d * float((qb[i] >> sh) & 0xF) - dm);
-    } else if (wtype == 14) {   // Q6_K
-        device const block_q6_K * b = (device const block_q6_K *) row + k0 / 256;
-        const uint w = k0 % 256, n = w / 128, g = (w % 128) / 32, l0 = w % 32;
-        const float d = float(b->d) * float(b->scales[8 * n + l0 / 16 + 2 * g]);
-        device const uchar * ql = b->ql + 64 * n + (g & 1) * 32 + l0;
-        device const uchar * qh = b->qh + 32 * n + l0;
-        const uint s4 = (g >> 1) * 4, s2 = 2 * g;
-        for (int i = 0; i < 16; i++) out[i] = half(d * float(int(((ql[i] >> s4) & 0xF) | (((qh[i] >> s2) & 3) << 4)) - 32));
     } else if (wtype == 8) {    // Q8_0
         device const block_q8_0 * b = (device const block_q8_0 *) row + k0 / 32;
         const float d = b->d;
@@ -121,7 +114,7 @@ inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * o
             const uint q = hi ? (b->qs[i] >> 4) | (((qh >> (i + 16)) & 1) << 4) : (b->qs[i] & 0xF) | (((qh >> i) & 1) << 4);
             out[i] = half(d * float(int(q) - 16));
         }
-    } else {                    // BF16
+    } else if (!EXP) {          // BF16
         device const ushort * p = (device const ushort *) row + k0;
         for (int i = 0; i < 16; i++) out[i] = half(bf16f(p[i]));
     }
@@ -224,7 +217,7 @@ kernel void k_moe_gemm(device const uchar * W [[buffer(0)]], device float * A [[
     for (int i = 0; i < 8; i++) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (uint k0 = 0; k0 < a.K; k0 += GM_BK) {
         half wv[16];
-        deq16(wrow, a.wtype, k0 + 16 * wh, wv);
+        deq16<true>(wrow, a.wtype, k0 + 16 * wh, wv);
         for (int i = 0; i < 16; i++) sa[wr * GM_BK + 16 * wh + i] = wv[i];
         const float4 x0 = *(device const float4 *) (xrow + k0 + xk), x1 = *(device const float4 *) (xrow + k0 + xk + 4);
         for (int i = 0; i < 4; i++) { sb[xt * GM_BK + xk + i] = xvalid ? half(x0[i]) : half(0); sb[xt * GM_BK + xk + 4 + i] = xvalid ? half(x1[i]) : half(0); }
@@ -347,7 +340,7 @@ kernel void k_moe_gemm2(device const uchar * W [[buffer(0)]], device float * A [
     for (int i = 0; i < 8; i++) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (uint k0 = 0; k0 < a.K; k0 += GM_BK) {
         half wv[16];
-        deq16(wrow, a.wtype, k0 + 16 * wh, wv);
+        deq16<true>(wrow, a.wtype, k0 + 16 * wh, wv);
         gemm_blk_stage(sa, sb, wr, wh, wv, true, xt, xk, *(device const float4 *) (xrow + k0 + xk), *(device const float4 *) (xrow + k0 + xk + 4), xvalid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         gemm_blk_core(sa, sb, sg, mc);
@@ -513,7 +506,7 @@ kernel void k_moe_gemm3(device const uchar * W [[buffer(0)]], device const uchar
     auto stage = [&](uint k0, threadgroup half * sa, threadgroup half * sb) {
         if (wst) {
             half wv[16];
-            deq16(wrow, a.wtype, k0 + 16 * wh, wv);
+            deq16<true>(wrow, a.wtype, k0 + 16 * wh, wv);
             thread const half4 * w4 = (thread const half4 *) wv;
             threadgroup half4 * a0 = (threadgroup half4 *) (sa + BLK(wr, 16 * wh)), * a1 = (threadgroup half4 *) (sa + BLK(wr, 16 * wh + 8));
             a0[0] = w4[0]; a0[1] = w4[1]; a1[0] = w4[2]; a1[1] = w4[3];
@@ -1140,7 +1133,7 @@ kernel void k_moe_gemm_t(device const uchar * W [[buffer(0)]], device float * A 
     auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
     for (uint k0 = 0; k0 < a.K; k0 += GM_BK) {
         half wv[16];
-        deq16(wrow, a.wtype, k0 + 16 * wh, wv);
+        deq16<true>(wrow, a.wtype, k0 + 16 * wh, wv);
         const float4 x0 = *(device const float4 *) (xrow + k0 + xk), x1 = *(device const float4 *) (xrow + k0 + xk + 4);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int i = 0; i < 16; i++) sa[wr * GM_BK + 16 * wh + i] = wv[i];
