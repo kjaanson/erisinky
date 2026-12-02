@@ -636,7 +636,7 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool,
+    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool, pub(crate) split_vrouter: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -819,7 +819,7 @@ impl Engine {
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
-            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
+            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(), split_vrouter: false,
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), n_pass_override: std::cell::Cell::new(N_PASS),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
@@ -830,6 +830,12 @@ impl Engine {
             max_ctx, n_vocab,
         };
         let mut eng = eng;
+        // k_router_topk_route_verify's fused last-threadgroup routing reads stale router logits below Apple10:
+        // there it runs as two dispatches (INK_SEP_TOPK=1 forces that everywhere)
+        eng.split_vrouter = std::env::var("INK_SEP_TOPK").is_ok() || {
+            use objc2_metal::MTLDevice;
+            !eng.gpu.dev.supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+        };
         eng.ensure_batch(64);
         let ok = !eng.hgemm || eng.layout_ok();
         eng.release_batch();
@@ -4362,7 +4368,7 @@ impl Engine {
             sel_off: u32, t: u32, perm_off: u32, inv_off: u32,
             aw_off: u32, ind_off: u32, tiles_off: u32, gu_y: u32,
             dn_y: u32, ctr: u32, pad0: u32, pad1: u32,
-            wscale: f32, pad2: u32, pad3: u32, pad4: u32,
+            wscale: f32, mode: u32, pad3: u32, pad4: u32,
         }
         let moe_eff = self.per_stage_moe.get().map_or(self.verify_moe.get(), |arr| arr[stage_of_slot(slot)]);
         let ra = RouterTopkRouteArgs {
@@ -4371,10 +4377,15 @@ impl Engine {
             aw_off: b.aw, ind_off: b.ind, tiles_off: b.tl[0],
             gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
             ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm(),
-            wscale: self.wscale, pad2: 0, pad3: 0, pad4: 0,
+            wscale: self.wscale, mode: 0, pad3: 0, pad4: 0,
         };
         e.buf(&self.ctr, 0, 8);
-        self.go(e, C_TOPK, "k_router_topk_route_verify", &ra, (32, 1, 1), 128);
+        if self.split_vrouter {
+            self.go(e, C_TOPK, "k_router_topk_route_verify", &RouterTopkRouteArgs { mode: 1, ..ra }, (32, 1, 1), 128);
+            self.go(e, C_TOPK, "k_router_topk_route_verify", &RouterTopkRouteArgs { mode: 2, ..ra }, (1, 1, 1), 128);
+        } else {
+            self.go(e, C_TOPK, "k_router_topk_route_verify", &ra, (32, 1, 1), 128);
+        }
 
         if self.skip.get() & (1 << C_GU) == 0 {
             let g = MoeGemmHArgs {

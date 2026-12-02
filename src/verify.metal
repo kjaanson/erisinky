@@ -4431,9 +4431,13 @@ struct RouterTopkRouteArgs {
     uint sel_off, T, perm_off, inv_off;
     uint aw_off, ind_off, tiles_off, gu_y;
     uint dn_y, ctr, pad0, pad1;
-    float wscale; uint pad2, pad3, pad4;
+    float wscale; uint mode, pad3, pad4;
 };
 
+// mode 0: fused (the last threadgroup routes). It reads the router logits that the other threadgroups stored with plain
+//         device writes, which MSL only makes visible for coherent(device) memory: fine on M5 (Apple10), stale on
+//         Apple7-9 (as with k_mv post=1), giving non-deterministic expert choices.
+// mode 1: router logits only (all 32 threadgroups). mode 2: routing only (threadgroup 0, logits from the mode-1 dispatch).
 kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                                        constant RouterTopkRouteArgs & a [[buffer(5)]],
                                        device atomic_uint * CTR [[buffer(8)]],
@@ -4441,8 +4445,10 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
                                        ushort tid [[thread_index_in_threadgroup]],
                                        ushort sg [[simdgroup_index_in_threadgroup]],
                                        ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = tg * 4u + sg;
     const uint T = min(a.T, (uint) VER_MAX_T);
+    if (a.mode == 2u && tg != 0u) return;
+    if (a.mode != 2u) {
+    const uint row = tg * 4u + sg;
     device const ushort * wp = (device const ushort *) (PB + a.w_off) + (ulong) row * E;
     device const half * X = (device const half *) (A + a.xh_off);
 
@@ -4475,9 +4481,11 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
     RT_ST(0u, s0); RT_ST(1u, s1); RT_ST(2u, s2); RT_ST(3u, s3);
     if (T > 4u) { RT_ST(4u, s4); RT_ST(5u, s5); RT_ST(6u, s6); RT_ST(7u, s7); }
     #undef RT_ST
+    }   // mode != 2
+    if (a.mode == 1u) return;
 
     threadgroup uint flag;
-    if (!last_tg(CTR + a.ctr, 32u, tid, &flag)) return;
+    if (a.mode == 0u && !last_tg(CTR + a.ctr, 32u, tid, &flag)) return;
 
     threadgroup atomic_uint cnt[NEXP];
     threadgroup uint off[NEXP], toff[NEXP];

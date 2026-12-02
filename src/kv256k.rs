@@ -4711,7 +4711,7 @@ impl<'a> Kv256kPool<'a> {
                 sel_off: u32, t: u32, perm_off: u32, inv_off: u32,
                 aw_off: u32, ind_off: u32, tiles_off: u32, gu_y: u32,
                 dn_y: u32, ctr: u32, pad0: u32, pad1: u32,
-                wscale: f32, pad2: u32, pad3: u32, pad4: u32,
+                wscale: f32, mode: u32, pad3: u32, pad4: u32,
             }
             let moe_eff = moe_ovr.unwrap_or_else(|| self.eng.per_stage_moe.get().map_or(self.verify_moe, |arr| arr[crate::engine::stage_of_slot(slot)]));
             let ra = RouterTopkRouteArgs {
@@ -4720,10 +4720,15 @@ impl<'a> Kv256kPool<'a> {
                 aw_off: da.aw, ind_off: da.ind, tiles_off: da.tl[0],
                 gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
                 ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm(),
-                wscale: self.eng.wscale, pad2: 0, pad3: 0, pad4: 0,
+                wscale: self.eng.wscale, mode: 0, pad3: 0, pad4: 0,
             };
             e.buf(&self.eng.ctr, 0, 8);
-            enc_go(self.eng, e, skip, C_TOPK, "k_router_topk_route_verify", &ra, (32, 1, 1), 128);
+            if self.eng.split_vrouter {
+                enc_go(self.eng, e, skip, C_TOPK, "k_router_topk_route_verify", &RouterTopkRouteArgs { mode: 1, ..ra }, (32, 1, 1), 128);
+                enc_go(self.eng, e, skip, C_TOPK, "k_router_topk_route_verify", &RouterTopkRouteArgs { mode: 2, ..ra }, (1, 1, 1), 128);
+            } else {
+                enc_go(self.eng, e, skip, C_TOPK, "k_router_topk_route_verify", &ra, (32, 1, 1), 128);
+            }
 
             if skip & (1 << C_GU) == 0 {
                 let g = MoeGemmHArgs {
