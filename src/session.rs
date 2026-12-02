@@ -138,7 +138,7 @@ impl<'a> Session<'a> {
                 eng.gen_reserve(self.n_past);
                 wait_ok(&eng.step(self.n_past, true, false));
                 self.n_past += 1;
-                tok = sampler.sample(eng.logits());
+                tok = sampler.sample_with_softcap(eng.logits(), eng.effective_decode_softcap());
                 n += 1;
                 stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
             }

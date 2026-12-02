@@ -51,6 +51,7 @@ kernel void k_moe_route4(device float * A [[buffer(2)]], constant Route4Args & a
     threadgroup atomic_uint cnt[NEXP];
     threadgroup uint off[NEXP], toff[NTC_B][NEXP];
     threadgroup atomic_uint fill[NEXP];
+    threadgroup uchar sel_e[2048];
     if (tid < NEXP) {
         atomic_store_explicit(&cnt[tid], 0, memory_order_relaxed);
         atomic_store_explicit(&fill[tid], 0, memory_order_relaxed);
@@ -59,19 +60,20 @@ kernel void k_moe_route4(device float * A [[buffer(2)]], constant Route4Args & a
     const uint n = a.T * TOPK;
     for (uint i = tid; i < n; i += 1024) {
         const uint e = (uint) A[a.sel_off + (i / TOPK) * 16 + (i % TOPK)];
+        if (i < 2048u) sel_e[i] = (uchar) e;
         atomic_fetch_add_explicit(&cnt[e], 1, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         uint s = 0, ts[NTC_B] = {0, 0, 0, 0};
         for (int e = 0; e < NEXP; e++) {
-            const uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed), r = c % 128;
+            const uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed), n128 = c / 128, r = c % 128;
             off[e] = s; s += c;
             for (int k = 0; k < NTC_B; k++) toff[k][e] = ts[k];
-            ts[0] += c / 128 + (r > 64 ? 1 : 0);
-            ts[1] += (r >= 3 && r <= 64) ? 1 : 0;
-            ts[2] += (r == 2) ? 1 : 0;
-            ts[3] += (r == 1) ? 1 : 0;
+            ts[0] += n128 + (r > 64 ? 1 : 0);
+            ts[1] += ((r >= 3 && r <= 64) || (n128 > 0 && r > 0 && r <= 2)) ? 1 : 0;
+            ts[2] += (n128 == 0 && r == 2) ? 1 : 0;
+            ts[3] += (n128 == 0 && r == 1) ? 1 : 0;
         }
         device uint * ind = (device uint *) (A + a.ind_off);
         for (int c = 0; c < NTC_B; c++) {
@@ -82,13 +84,28 @@ kernel void k_moe_route4(device float * A [[buffer(2)]], constant Route4Args & a
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device uint * perm = (device uint *) (A + a.perm_off);
     device uint * inv = (device uint *) (A + a.inv_off);
-    for (uint i = tid; i < n; i += 1024) {
-        const uint t = i / TOPK, k = i % TOPK;
-        const uint e = (uint) A[a.sel_off + t * 16 + k];
-        const uint slot = off[e] + atomic_fetch_add_explicit(&fill[e], 1, memory_order_relaxed);
-        perm[slot] = t;
-        inv[i] = slot;
-        A[a.aw_off + slot] = A[a.sel_off + t * 16 + TOPK + k];
+    if (n <= 2048u) {
+        if (tid < NEXP) {
+            uint slot = off[tid];
+            for (uint i = 0u; i < n; i++) {
+                if ((uint) sel_e[i] == tid) {
+                    const uint t = i / TOPK, k = i % TOPK;
+                    perm[slot] = t;
+                    inv[i] = slot;
+                    A[a.aw_off + slot] = A[a.sel_off + t * 16 + TOPK + k];
+                    slot++;
+                }
+            }
+        }
+    } else {
+        for (uint i = tid; i < n; i += 1024) {
+            const uint t = i / TOPK, k = i % TOPK;
+            const uint e = (uint) A[a.sel_off + t * 16 + k];
+            const uint slot = off[e] + atomic_fetch_add_explicit(&fill[e], 1, memory_order_relaxed);
+            perm[slot] = t;
+            inv[i] = slot;
+            A[a.aw_off + slot] = A[a.sel_off + t * 16 + TOPK + k];
+        }
     }
     if (tid < NEXP) {
         const uint c = atomic_load_explicit(&cnt[tid], memory_order_relaxed), n128 = c / 128, r = c % 128;
@@ -97,7 +114,7 @@ kernel void k_moe_route4(device float * A [[buffer(2)]], constant Route4Args & a
         if (r > 0) {
             device uint * tt;
             if (r > 64) tt = t8 + n128 * 4;
-            else if (r >= 3) tt = (device uint *) (A + a.tiles_off[1]) + toff[1][tid] * 4;
+            else if (r >= 3 || n128 > 0) tt = (device uint *) (A + a.tiles_off[1]) + toff[1][tid] * 4;
             else if (r == 2) tt = (device uint *) (A + a.tiles_off[2]) + toff[2][tid] * 4;
             else tt = (device uint *) (A + a.tiles_off[3]) + toff[3][tid] * 4;
             tt[0] = tid; tt[1] = off[tid] + n128 * 128; tt[2] = r; tt[3] = 0;
@@ -205,11 +222,11 @@ kernel void k_moe_dir_dn(device const uchar * W [[buffer(0)]], device float * A 
                 const float d = float(bq->d);
                 device const packed_char4 * q = (device const packed_char4 *) bq->qs;
                 float4 wv[8];
-                for (int i = 0; i < 8; i++) wv[i] = float4(char4(q[i])) * d;
+                for (int i = 0; i < 8; i++) wv[i] = float4(char4(q[i]));
                 for (int t = 0; t < NT; t++) {
                     float s = 0;
                     for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
-                    sumf[r][t] += s;
+                    sumf[r][t] += s * d;
                 }
             } else {
                 device const block_q5_0 * bq = (device const block_q5_0 *) rowp + ib;
@@ -220,13 +237,13 @@ kernel void k_moe_dir_dn(device const uchar * W [[buffer(0)]], device float * A 
                 for (int i = 0; i < 4; i++) {
                     const uchar4 q = uchar4(qs4[i]);
                     const uint hl = qh >> (4 * i), hh = qh >> (4 * i + 16);
-                    wv[i] = (float4(int4(uint4(q & 0xF) | ((uint4(hl, hl >> 1, hl >> 2, hl >> 3) & 1) << 4))) - 16.0f) * d;
-                    wv[4 + i] = (float4(int4(uint4(q >> 4) | ((uint4(hh, hh >> 1, hh >> 2, hh >> 3) & 1) << 4))) - 16.0f) * d;
+                    wv[i] = float4(int4(uint4(q & 0xF) | ((uint4(hl, hl >> 1, hl >> 2, hl >> 3) & 1) << 4))) - 16.0f;
+                    wv[4 + i] = float4(int4(uint4(q >> 4) | ((uint4(hh, hh >> 1, hh >> 2, hh >> 3) & 1) << 4))) - 16.0f;
                 }
                 for (int t = 0; t < NT; t++) {
                     float s = 0;
                     for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
-                    sumf[r][t] += s;
+                    sumf[r][t] += s * d;
                 }
             }
         }

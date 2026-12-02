@@ -47,6 +47,7 @@ kernel void k_moe_route6(device float * A [[buffer(2)]], constant Route6Args & a
     threadgroup atomic_uint cnt[NEXP];
     threadgroup uint off[NEXP], toff[NTC_OPT][NEXP];
     threadgroup atomic_uint fill[NEXP];
+    threadgroup uchar sel_e[2048];
     if (tid < NEXP) {
         atomic_store_explicit(&cnt[tid], 0u, memory_order_relaxed);
         atomic_store_explicit(&fill[tid], 0u, memory_order_relaxed);
@@ -55,6 +56,7 @@ kernel void k_moe_route6(device float * A [[buffer(2)]], constant Route6Args & a
     const uint n = a.T * TOPK;
     for (uint i = tid; i < n; i += 1024u) {
         const uint e = (uint) A[a.sel_off + (i / TOPK) * 16u + (i % TOPK)];
+        if (i < 2048u) sel_e[i] = (uchar) e;
         atomic_fetch_add_explicit(&cnt[e], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -62,12 +64,13 @@ kernel void k_moe_route6(device float * A [[buffer(2)]], constant Route6Args & a
         uint s = 0u, ts[NTC_OPT] = {0u, 0u, 0u, 0u, 0u, 0u};
         for (int e = 0; e < NEXP; e++) {
             const uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
-            const uint r = c % 128u;
+            const uint n128 = c / 128u, r = c % 128u;
             off[e] = s; s += c;
             for (int k = 0; k < NTC_OPT; k++) toff[k][e] = ts[k];
-            ts[0] += c / 128u;
+            ts[0] += n128;
             if (r > 0u) {
-                const uint cls = route6_class(r, a.c_dir_max, a.c_sg1_max, a.c_sg2_max);
+                uint cls = route6_class(r, a.c_dir_max, a.c_sg1_max, a.c_sg2_max);
+                if (n128 > 0u && cls >= 4u) cls = 3u;
                 ts[cls] += 1u;
             }
         }
@@ -80,13 +83,28 @@ kernel void k_moe_route6(device float * A [[buffer(2)]], constant Route6Args & a
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device uint * perm = (device uint *) (A + a.perm_off);
     device uint * inv = (device uint *) (A + a.inv_off);
-    for (uint i = tid; i < n; i += 1024u) {
-        const uint t = i / TOPK, k = i % TOPK;
-        const uint e = (uint) A[a.sel_off + t * 16u + k];
-        const uint slot = off[e] + atomic_fetch_add_explicit(&fill[e], 1u, memory_order_relaxed);
-        perm[slot] = t;
-        inv[i] = slot;
-        A[a.aw_off + slot] = A[a.sel_off + t * 16u + TOPK + k];
+    if (n <= 2048u) {
+        if (tid < NEXP) {
+            uint slot = off[tid];
+            for (uint i = 0u; i < n; i++) {
+                if ((uint) sel_e[i] == tid) {
+                    const uint t = i / TOPK, k = i % TOPK;
+                    perm[slot] = t;
+                    inv[i] = slot;
+                    A[a.aw_off + slot] = A[a.sel_off + t * 16u + TOPK + k];
+                    slot++;
+                }
+            }
+        }
+    } else {
+        for (uint i = tid; i < n; i += 1024u) {
+            const uint t = i / TOPK, k = i % TOPK;
+            const uint e = (uint) A[a.sel_off + t * 16u + k];
+            const uint slot = off[e] + atomic_fetch_add_explicit(&fill[e], 1u, memory_order_relaxed);
+            perm[slot] = t;
+            inv[i] = slot;
+            A[a.aw_off + slot] = A[a.sel_off + t * 16u + TOPK + k];
+        }
     }
     if (tid < NEXP) {
         const uint c = atomic_load_explicit(&cnt[tid], memory_order_relaxed);
@@ -96,7 +114,8 @@ kernel void k_moe_route6(device float * A [[buffer(2)]], constant Route6Args & a
             t0[j * 4 + 0] = tid; t0[j * 4 + 1] = off[tid] + j * 128u; t0[j * 4 + 2] = 128u; t0[j * 4 + 3] = 0u;
         }
         if (r > 0u) {
-            const uint cls = route6_class(r, a.c_dir_max, a.c_sg1_max, a.c_sg2_max);
+            uint cls = route6_class(r, a.c_dir_max, a.c_sg1_max, a.c_sg2_max);
+            if (n128 > 0u && cls >= 4u) cls = 3u;
             device uint * tt = (cls == 0u)
                 ? (t0 + n128 * 4u)
                 : ((device uint *) (A + a.tiles_off[cls]) + toff[cls][tid] * 4u);
@@ -108,7 +127,55 @@ kernel void k_moe_route6(device float * A [[buffer(2)]], constant Route6Args & a
 // ---- Zero-spill dynamic direct quantized MoE gate_up + SiTU * aw -> half acth (cnt in 1..=MAX_NT).
 // Grid: (tiles, FF / 4), TG = 128 (4 simdgroups, 1 gate + 1 up row per simdgroup).
 // Superblock-per-simdgroup layout: all 32 lanes read one 256-weight Q4_K block ONCE into 16 float regs
-// (wg_l, wg_h, wu_l, wu_h) and dot across all `cnt` tokens from L1 — ZERO TG staging, ZERO barriers!
+// (wg_l, wg_h, wu_l, wu_h) and dot across all `cnt` tokens from L1 — ZERO TG staging, ZERO barriers,
+// ZERO stack spills (compile-time scalar accumulators per `cnt` branch, unconditional `simd_sum`)!
+#define MOE_GU_LOAD_BLK(ib) \
+    device const block_q4_K * bg = wg + (ib); \
+    const uint qg = *(device const uint *) (bg->qs + 4 * lane); \
+    float gsc0, gm0, gsc1, gm1; \
+    scale_min_k4(2 * j, bg->scales, gsc0, gm0); \
+    scale_min_k4(2 * j + 1, bg->scales, gsc1, gm1); \
+    const float gd = float(bg->d), gdm = float(bg->dmin); \
+    const float4 wgl = fma(float4(qg & 0xFu, (qg >> 8) & 0xFu, (qg >> 16) & 0xFu, (qg >> 24) & 0xFu), gd * gsc0, -(gdm * gm0)); \
+    const float4 wgh = fma(float4((qg >> 4) & 0xFu, (qg >> 12) & 0xFu, (qg >> 20) & 0xFu, (qg >> 28) & 0xFu), gd * gsc1, -(gdm * gm1)); \
+    device const block_q4_K * bu = wu + (ib); \
+    const uint qu = *(device const uint *) (bu->qs + 4 * lane); \
+    float usc0, um0, usc1, um1; \
+    scale_min_k4(2 * j, bu->scales, usc0, um0); \
+    scale_min_k4(2 * j + 1, bu->scales, usc1, um1); \
+    const float ud = float(bu->d), udm = float(bu->dmin); \
+    const float4 wul = fma(float4(qu & 0xFu, (qu >> 8) & 0xFu, (qu >> 16) & 0xFu, (qu >> 24) & 0xFu), ud * usc0, -(udm * um0)); \
+    const float4 wuh = fma(float4((qu >> 4) & 0xFu, (qu >> 12) & 0xFu, (qu >> 20) & 0xFu, (qu >> 28) & 0xFu), ud * usc1, -(udm * um1)); \
+    const uint xoff = (uint) ((ib) * 256 + 64 * j + l0)
+
+#define MOE_GU_ACC(t_idx, sgv, suv) do { \
+    device const half * xt = X + (ulong) (as0 + (t_idx)) * a.K + xoff; \
+    const float4 xl = float4(*(device const half4 *) xt); \
+    const float4 xh = float4(*(device const half4 *) (xt + 32)); \
+    (sgv) += dot(wgl, xl) + dot(wgh, xh); \
+    (suv) += dot(wul, xl) + dot(wuh, xh); \
+} while (0)
+
+#define MOE_GU_STORE(t_idx, sgv, suv) do { \
+    const float gt = simd_sum(sgv); \
+    const float up = simd_sum(suv); \
+    if (lane == 0) { \
+        const float su = a.lbeta > 0.0f ? a.lbeta * tanh(up / a.lbeta) : up; \
+        const float o = (A[a.aw_off + as0 + (t_idx)] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su; \
+        act[(ulong) (as0 + (t_idx)) * FF + row] = half(o); \
+    } \
+} while (0)
+
+#define MOE_GU_STORE_COND(t_idx, sgv, suv) do { \
+    const float gt = simd_sum(sgv); \
+    const float up = simd_sum(suv); \
+    if (lane == 0 && (t_idx) < cnt) { \
+        const float su = a.lbeta > 0.0f ? a.lbeta * tanh(up / a.lbeta) : up; \
+        const float o = (A[a.aw_off + as0 + (t_idx)] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su; \
+        act[(ulong) (as0 + (t_idx)) * FF + row] = half(o); \
+    } \
+} while (0)
+
 template <int MAX_NT>
 kernel void k_moe_dir_gu_dyn(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]],
                              constant MoeGemmHArgs & a [[buffer(5)]],
@@ -125,61 +192,113 @@ kernel void k_moe_dir_gu_dyn(device const uchar * W [[buffer(0)]], device float 
     device const block_q4_K * wg = (device const block_q4_K *) (W + ebase + (ulong) row * a.row_bytes);
     device const block_q4_K * wu = (device const block_q4_K *) (W + ebase + (ulong) (FF + row) * a.row_bytes);
     device const half * X = (device const half *) (A + a.xh_off);
+    device half * act = (device half *) (A + a.out_off);
 
     const int j = lane / 8, l0 = 4 * (lane % 8);
     const int nb = (int) (a.K / 256u);
-    float sumg[MAX_NT];
-    float sumu[MAX_NT];
-    for (int t = 0; t < MAX_NT; t++) { sumg[t] = 0.0f; sumu[t] = 0.0f; }
 
-    for (int ib = 0; ib < nb; ib++) {
-        // Load & dequantize 8 gate weights + 8 up weights ONCE per superblock
-        device const block_q4_K * bg = wg + ib;
-        const uint qg = *(device const uint *) (bg->qs + 4 * lane);
-        float gsc0, gm0, gsc1, gm1;
-        scale_min_k4(2 * j, bg->scales, gsc0, gm0);
-        scale_min_k4(2 * j + 1, bg->scales, gsc1, gm1);
-        const float gd = float(bg->d), gdm = float(bg->dmin);
-        const float4 wgl = fma(float4(qg & 0xFu, (qg >> 8) & 0xFu, (qg >> 16) & 0xFu, (qg >> 24) & 0xFu), gd * gsc0, -(gdm * gm0));
-        const float4 wgh = fma(float4((qg >> 4) & 0xFu, (qg >> 12) & 0xFu, (qg >> 20) & 0xFu, (qg >> 28) & 0xFu), gd * gsc1, -(gdm * gm1));
-
-        device const block_q4_K * bu = wu + ib;
-        const uint qu = *(device const uint *) (bu->qs + 4 * lane);
-        float usc0, um0, usc1, um1;
-        scale_min_k4(2 * j, bu->scales, usc0, um0);
-        scale_min_k4(2 * j + 1, bu->scales, usc1, um1);
-        const float ud = float(bu->d), udm = float(bu->dmin);
-        const float4 wul = fma(float4(qu & 0xFu, (qu >> 8) & 0xFu, (qu >> 16) & 0xFu, (qu >> 24) & 0xFu), ud * usc0, -(udm * um0));
-        const float4 wuh = fma(float4((qu >> 4) & 0xFu, (qu >> 12) & 0xFu, (qu >> 20) & 0xFu, (qu >> 28) & 0xFu), ud * usc1, -(udm * um1));
-
-        const uint xoff = (uint) (ib * 256 + 64 * j + l0);
-        for (uint t = 0; t < cnt; t++) {
-            device const half * xt = X + (ulong) (as0 + t) * a.K + xoff;
-            const float4 xl = float4(*(device const half4 *) xt);
-            const float4 xh = float4(*(device const half4 *) (xt + 32));
-            sumg[t] += dot(wgl, xl) + dot(wgh, xh);
-            sumu[t] += dot(wul, xl) + dot(wuh, xh);
+    if (cnt == 1u) {
+        float g0 = 0.0f, u0 = 0.0f;
+        for (int ib = 0; ib < nb; ib++) { MOE_GU_LOAD_BLK(ib); MOE_GU_ACC(0u, g0, u0); }
+        MOE_GU_STORE(0u, g0, u0);
+    } else if (cnt == 2u) {
+        float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+        for (int ib = 0; ib < nb; ib++) {
+            MOE_GU_LOAD_BLK(ib);
+            MOE_GU_ACC(0u, g0, u0); MOE_GU_ACC(1u, g1, u1);
         }
-    }
-
-    device half * act = (device half *) (A + a.out_off);
-    for (uint t = 0; t < cnt; t++) {
-        const float gt = simd_sum(sumg[t]);
-        const float up = simd_sum(sumu[t]);
-        if (lane == 0) {
-            const float su = a.lbeta > 0.0f ? a.lbeta * tanh(up / a.lbeta) : up;
-            const float o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
-            act[(ulong) (as0 + t) * FF + row] = half(o);
+        MOE_GU_STORE(0u, g0, u0); MOE_GU_STORE(1u, g1, u1);
+    } else if (cnt == 3u) {
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, u0 = 0.0f, u1 = 0.0f, u2 = 0.0f;
+        for (int ib = 0; ib < nb; ib++) {
+            MOE_GU_LOAD_BLK(ib);
+            MOE_GU_ACC(0u, g0, u0); MOE_GU_ACC(1u, g1, u1); MOE_GU_ACC(2u, g2, u2);
         }
+        MOE_GU_STORE(0u, g0, u0); MOE_GU_STORE(1u, g1, u1); MOE_GU_STORE(2u, g2, u2);
+    } else if (cnt == 4u || MAX_NT <= 4) {
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+        for (int ib = 0; ib < nb; ib++) {
+            MOE_GU_LOAD_BLK(ib);
+            MOE_GU_ACC(0u, g0, u0); MOE_GU_ACC(1u, g1, u1); MOE_GU_ACC(2u, g2, u2); MOE_GU_ACC(3u, g3, u3);
+        }
+        MOE_GU_STORE(0u, g0, u0); MOE_GU_STORE(1u, g1, u1); MOE_GU_STORE(2u, g2, u2); MOE_GU_STORE(3u, g3, u3);
+    } else {
+        // MAX_NT == 8, cnt in 5..=8: zero local arrays, zero branches in hot loop, unconditional simd_sum!
+        const uint t5 = min(5u, cnt - 1u);
+        const uint t6 = min(6u, cnt - 1u);
+        const uint t7 = min(7u, cnt - 1u);
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+        for (int ib = 0; ib < nb; ib++) {
+            MOE_GU_LOAD_BLK(ib);
+            MOE_GU_ACC(0u, g0, u0); MOE_GU_ACC(1u, g1, u1); MOE_GU_ACC(2u, g2, u2); MOE_GU_ACC(3u, g3, u3);
+            MOE_GU_ACC(4u, g4, u4); MOE_GU_ACC(t5, g5, u5); MOE_GU_ACC(t6, g6, u6); MOE_GU_ACC(t7, g7, u7);
+        }
+        MOE_GU_STORE(0u, g0, u0); MOE_GU_STORE(1u, g1, u1); MOE_GU_STORE(2u, g2, u2); MOE_GU_STORE(3u, g3, u3);
+        MOE_GU_STORE(4u, g4, u4);
+        MOE_GU_STORE_COND(5u, g5, u5); MOE_GU_STORE_COND(6u, g6, u6); MOE_GU_STORE_COND(7u, g7, u7);
     }
 }
+#undef MOE_GU_LOAD_BLK
+#undef MOE_GU_ACC
+#undef MOE_GU_STORE
+#undef MOE_GU_STORE_COND
 template [[host_name("k_moe_dir_gu_dyn4")]] kernel void k_moe_dir_gu_dyn<4>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 template [[host_name("k_moe_dir_gu_dyn8")]] kernel void k_moe_dir_gu_dyn<8>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 
 // ---- Zero-spill dynamic direct quantized MoE down (Q8_0 & Q5_0) -> half yd (cnt in 1..=MAX_NT).
 // Grid: (tiles, E / 4), TG = 128 (4 simdgroups, 1 row per simdgroup).
-// Unpacks each 32-weight Q8_0 or Q5_0 block ONCE into 8 char4 regs (only 8 32-bit regs!) + fp32 scale `d`,
-// then dots against all `cnt` tokens from L1 — ZERO TG staging, ZERO barriers, exact fp32 scaling!
+// Unpacks each 32-weight Q8_0 or Q5_0 block ONCE into 8 char4 regs + fp32 scale `d`,
+// then dots against compile-time scalar accumulators (ZERO local array spills, unconditional `simd_sum`)!
+#define MOE_DN_LOAD_BLK(ib) \
+    char4 qv0, qv1, qv2, qv3, qv4, qv5, qv6, qv7; \
+    float d; \
+    if (a.wtype == 8u) { \
+        device const block_q8_0 * bq = (device const block_q8_0 *) rowp + (ib); \
+        d = float(bq->d); \
+        device const packed_char4 * q = (device const packed_char4 *) bq->qs; \
+        qv0 = char4(q[0]); qv1 = char4(q[1]); qv2 = char4(q[2]); qv3 = char4(q[3]); \
+        qv4 = char4(q[4]); qv5 = char4(q[5]); qv6 = char4(q[6]); qv7 = char4(q[7]); \
+    } else { \
+        device const block_q5_0 * bq = (device const block_q5_0 *) rowp + (ib); \
+        d = float(bq->d); \
+        const ushort4 qa = ushort4(((device const packed_ushort4 *) bq->qs)[0]); \
+        const ushort4 qb = ushort4(((device const packed_ushort4 *) bq->qs)[1]); \
+        const uint4 vv = uint4(uint(qa.x) | (uint(qa.y) << 16), uint(qa.z) | (uint(qa.w) << 16), \
+                               uint(qb.x) | (uint(qb.y) << 16), uint(qb.z) | (uint(qb.w) << 16)); \
+        const uint hb_lo = ((device const ushort *) bq->qh)[0]; \
+        const uint hb_hi = ((device const ushort *) bq->qh)[1]; \
+        uint h0, h1; \
+        h0 = (((hb_lo >>  0) & 0xFu) * 0x00204081u) & 0x01010101u; qv0 = as_type<char4>((vv.x & 0x0F0F0F0Fu) | ((0x01010101u - h0) * 0xF0u)); \
+        h1 = (((hb_hi >>  0) & 0xFu) * 0x00204081u) & 0x01010101u; qv4 = as_type<char4>(((vv.x >> 4) & 0x0F0F0F0Fu) | ((0x01010101u - h1) * 0xF0u)); \
+        h0 = (((hb_lo >>  4) & 0xFu) * 0x00204081u) & 0x01010101u; qv1 = as_type<char4>((vv.y & 0x0F0F0F0Fu) | ((0x01010101u - h0) * 0xF0u)); \
+        h1 = (((hb_hi >>  4) & 0xFu) * 0x00204081u) & 0x01010101u; qv5 = as_type<char4>(((vv.y >> 4) & 0x0F0F0F0Fu) | ((0x01010101u - h1) * 0xF0u)); \
+        h0 = (((hb_lo >>  8) & 0xFu) * 0x00204081u) & 0x01010101u; qv2 = as_type<char4>((vv.z & 0x0F0F0F0Fu) | ((0x01010101u - h0) * 0xF0u)); \
+        h1 = (((hb_hi >>  8) & 0xFu) * 0x00204081u) & 0x01010101u; qv6 = as_type<char4>(((vv.z >> 4) & 0x0F0F0F0Fu) | ((0x01010101u - h1) * 0xF0u)); \
+        h0 = (((hb_lo >> 12) & 0xFu) * 0x00204081u) & 0x01010101u; qv3 = as_type<char4>((vv.w & 0x0F0F0F0Fu) | ((0x01010101u - h0) * 0xF0u)); \
+        h1 = (((hb_hi >> 12) & 0xFu) * 0x00204081u) & 0x01010101u; qv7 = as_type<char4>(((vv.w >> 4) & 0x0F0F0F0Fu) | ((0x01010101u - h1) * 0xF0u)); \
+    }
+
+#define MOE_DN_ACC(t_idx, sf) do { \
+    device const half4 * xp = (device const half4 *) (X + (ulong) (as0 + (t_idx)) * a.K + (ulong) ib * 32ul); \
+    const float s = dot(float4(xp[0]), float4(qv0)) + dot(float4(xp[1]), float4(qv1)) \
+                  + dot(float4(xp[2]), float4(qv2)) + dot(float4(xp[3]), float4(qv3)) \
+                  + dot(float4(xp[4]), float4(qv4)) + dot(float4(xp[5]), float4(qv5)) \
+                  + dot(float4(xp[6]), float4(qv6)) + dot(float4(xp[7]), float4(qv7)); \
+    (sf) += s * d; \
+} while (0)
+
+#define MOE_DN_STORE(t_idx, sf) do { \
+    const float y = simd_sum(sf); \
+    if (lane == 0) yd[(ulong) (as0 + (t_idx)) * a.ldo + row] = half(y); \
+} while (0)
+
+#define MOE_DN_STORE_COND(t_idx, sf) do { \
+    const float y = simd_sum(sf); \
+    if (lane == 0 && (t_idx) < cnt) yd[(ulong) (as0 + (t_idx)) * a.ldo + row] = half(y); \
+} while (0)
+
 template <int MAX_NT>
 kernel void k_moe_dir_dn_dyn(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]],
                              constant MoeGemmHArgs & a [[buffer(5)]],
@@ -195,51 +314,54 @@ kernel void k_moe_dir_dn_dyn(device const uchar * W [[buffer(0)]], device float 
     const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
     device const uchar * rowp = W + ebase + (ulong) row * a.row_bytes;
     device const half * X = (device const half *) (A + a.xh_off);
+    device half * yd = (device half *) (A + a.out_off);
     const int nb = (int) (a.K / 32u);
 
-    float sumf[MAX_NT];
-    for (int t = 0; t < MAX_NT; t++) sumf[t] = 0.0f;
-
-    for (int ib = lane; ib < nb; ib += 32) {
-        char4 qv[8];
-        float d;
-        if (a.wtype == 8u) {
-            device const block_q8_0 * bq = (device const block_q8_0 *) rowp + ib;
-            d = float(bq->d);
-            device const packed_char4 * q = (device const packed_char4 *) bq->qs;
-            for (int i = 0; i < 8; i++) qv[i] = char4(q[i]);
-        } else {
-            device const block_q5_0 * bq = (device const block_q5_0 *) rowp + ib;
-            d = float(bq->d);
-            const ushort4 qa = ushort4(((device const packed_ushort4 *) bq->qs)[0]);
-            const ushort4 qb = ushort4(((device const packed_ushort4 *) bq->qs)[1]);
-            const uint4 vv = uint4(uint(qa.x) | (uint(qa.y) << 16), uint(qa.z) | (uint(qa.w) << 16),
-                                   uint(qb.x) | (uint(qb.y) << 16), uint(qb.z) | (uint(qb.w) << 16));
-            const uint hb_lo = ((device const ushort *) bq->qh)[0];
-            const uint hb_hi = ((device const ushort *) bq->qh)[1];
-            for (int i = 0; i < 4; i++) {
-                const uint n0 = vv[i] & 0x0F0F0F0Fu;
-                const uint h0 = (((hb_lo >> (4 * i)) & 0xFu) * 0x00204081u) & 0x01010101u;
-                qv[i] = as_type<char4>(n0 | ((0x01010101u - h0) * 0xF0u));
-                const uint n1 = (vv[i] >> 4) & 0x0F0F0F0Fu;
-                const uint h1 = (((hb_hi >> (4 * i)) & 0xFu) * 0x00204081u) & 0x01010101u;
-                qv[4 + i] = as_type<char4>(n1 | ((0x01010101u - h1) * 0xF0u));
-            }
+    if (cnt == 1u) {
+        float s0 = 0.0f;
+        for (int ib = lane; ib < nb; ib += 32) { MOE_DN_LOAD_BLK(ib); MOE_DN_ACC(0u, s0); }
+        MOE_DN_STORE(0u, s0);
+    } else if (cnt == 2u) {
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int ib = lane; ib < nb; ib += 32) {
+            MOE_DN_LOAD_BLK(ib);
+            MOE_DN_ACC(0u, s0); MOE_DN_ACC(1u, s1);
         }
-        for (uint t = 0; t < cnt; t++) {
-            device const half4 * xp = (device const half4 *) (X + (ulong) (as0 + t) * a.K + (ulong) ib * 32ul);
-            float s = 0.0f;
-            for (int i = 0; i < 8; i++) s += dot(float4(xp[i]), float4(qv[i]));
-            sumf[t] += s * d;
+        MOE_DN_STORE(0u, s0); MOE_DN_STORE(1u, s1);
+    } else if (cnt == 3u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        for (int ib = lane; ib < nb; ib += 32) {
+            MOE_DN_LOAD_BLK(ib);
+            MOE_DN_ACC(0u, s0); MOE_DN_ACC(1u, s1); MOE_DN_ACC(2u, s2);
         }
-    }
-
-    device half * yd = (device half *) (A + a.out_off);
-    for (uint t = 0; t < cnt; t++) {
-        const float y = simd_sum(sumf[t]);
-        if (lane == 0) yd[(ulong) (as0 + t) * a.ldo + row] = half(y);
+        MOE_DN_STORE(0u, s0); MOE_DN_STORE(1u, s1); MOE_DN_STORE(2u, s2);
+    } else if (cnt == 4u || MAX_NT <= 4) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int ib = lane; ib < nb; ib += 32) {
+            MOE_DN_LOAD_BLK(ib);
+            MOE_DN_ACC(0u, s0); MOE_DN_ACC(1u, s1); MOE_DN_ACC(2u, s2); MOE_DN_ACC(3u, s3);
+        }
+        MOE_DN_STORE(0u, s0); MOE_DN_STORE(1u, s1); MOE_DN_STORE(2u, s2); MOE_DN_STORE(3u, s3);
+    } else {
+        // MAX_NT == 8, cnt in 5..=8: zero local arrays, zero branches in hot loop, unconditional simd_sum!
+        const uint t5 = min(5u, cnt - 1u);
+        const uint t6 = min(6u, cnt - 1u);
+        const uint t7 = min(7u, cnt - 1u);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        for (int ib = lane; ib < nb; ib += 32) {
+            MOE_DN_LOAD_BLK(ib);
+            MOE_DN_ACC(0u, s0); MOE_DN_ACC(1u, s1); MOE_DN_ACC(2u, s2); MOE_DN_ACC(3u, s3);
+            MOE_DN_ACC(4u, s4); MOE_DN_ACC(t5, s5); MOE_DN_ACC(t6, s6); MOE_DN_ACC(t7, s7);
+        }
+        MOE_DN_STORE(0u, s0); MOE_DN_STORE(1u, s1); MOE_DN_STORE(2u, s2); MOE_DN_STORE(3u, s3);
+        MOE_DN_STORE(4u, s4);
+        MOE_DN_STORE_COND(5u, s5); MOE_DN_STORE_COND(6u, s6); MOE_DN_STORE_COND(7u, s7);
     }
 }
+#undef MOE_DN_LOAD_BLK
+#undef MOE_DN_ACC
+#undef MOE_DN_STORE
+#undef MOE_DN_STORE_COND
 template [[host_name("k_moe_dir_dn_dyn4")]] kernel void k_moe_dir_dn_dyn<4>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 template [[host_name("k_moe_dir_dn_dyn8")]] kernel void k_moe_dir_dn_dyn<8>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 
@@ -679,6 +801,36 @@ kernel void k_broadcast_cs_hcs(device const float * SRC [[buffer(4)]], device ha
     dst[(ulong) tap2 * dim + lc] = h2;
 }
 
+// Save/restore the 6 coda slots (18..23) of FP16 CS_POOL for a single session (LoopCD-Logits read-only coda pass).
+// Grid: (ceil(CS_NCH/256), 6, 1), TG = 256.
+struct CodaCsHcsArgs { uint seq_cs_off, max_batch, restore, pad0; };
+kernel void k_coda_cs_copy_hcs(device half * POOL [[buffer(4)]], constant CodaCsHcsArgs & a [[buffer(5)]],
+                               device const uint * META [[buffer(7)]], device half * BAK [[buffer(8)]],
+                               uint3 tgp [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]]) {
+    const uint ch = tgp.x * 256u + tid;
+    if (ch >= CS_NCH) return;
+    const uint seq_cs = META[a.seq_cs_off];
+    const uint c_idx = tgp.y;
+    const uint slot = 18u + c_idx;
+    uint branch, lc, dim;
+    if (ch < NKV * HD) { branch = 0u; lc = ch; dim = NKV * HD; }
+    else if (ch < 2u * NKV * HD) { branch = 1u; lc = ch - NKV * HD; dim = NKV * HD; }
+    else if (ch < 2u * NKV * HD + E) { branch = 2u; lc = ch - 2u * NKV * HD; dim = E; }
+    else { branch = 3u; lc = ch - (2u * NKV * HD + E); dim = E; }
+    device half * p = POOL + cs_branch_base(slot, branch, a.max_batch) + (ulong) seq_cs * (3ul * dim);
+    device half * b = BAK + ((ulong) c_idx * CS_NCH + ch) * 3ul;
+    if (a.restore == 0u) {
+        b[0] = p[0ul * dim + lc];
+        b[1] = p[1ul * dim + lc];
+        b[2] = p[2ul * dim + lc];
+    } else {
+        p[0ul * dim + lc] = b[0];
+        p[1ul * dim + lc] = b[1];
+        p[2ul * dim + lc] = b[2];
+    }
+}
+
 // Single-pass fused paged decode attention (exact mirror of k_attn_paged_b, using FP16 CS_POOL).
 kernel void k_attn_paged_b_hcs(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                                device kv_t * KV [[buffer(3)]], device half * CS [[buffer(4)]],
@@ -935,7 +1087,9 @@ kernel void k_postconv_hcs_chunk(device const uchar * PB [[buffer(1)]], device f
     float x[4];
     for (int j = 0; j < 4; j++) {
         const int lt = int(t) - 3 + j;
-        x[j] = lt >= 0 ? A[a.y_off + (ulong) lt * a.ldy + c] : float(hb[(ulong) taps[3 + lt] * E + c]);
+        x[j] = lt >= 0
+            ? (j < 3 ? float(half(A[a.y_off + (ulong) lt * a.ldy + c])) : A[a.y_off + (ulong) lt * a.ldy + c])
+            : float(hb[(ulong) taps[3 + lt] * E + c]);
     }
     const float o = (x[3] + w[0 * E + c] * x[0] + w[1 * E + c] * x[1] + w[2 * E + c] * x[2] + w[3 * E + c] * x[3]) * 0.4472135954999579f;
     A[a.out_off + (ulong) t * E + c] = (a.has_res ? A[a.res_off + (ulong) t * E + c] : 0.0f) + o;
@@ -1348,7 +1502,9 @@ kernel void k_kvprep_wht_write(device const uchar * PB [[buffer(1)]], device flo
             float x[4];
             for (int j = 0; j < 4; j++) {
                 const int lt = int(idx) - 3 + j;
-                x[j] = lt >= 0 ? A[xo + (ulong) lt * dim + c] : float(hb[(ulong) taps[3 + lt] * dim + c]);
+                x[j] = lt >= 0
+                    ? (j < 3 ? float(half(A[xo + (ulong) lt * dim + c])) : A[xo + (ulong) lt * dim + c])
+                    : float(hb[(ulong) taps[3 + lt] * dim + c]);
             }
             float acc = w[0 * dim + c] * x[0] + w[1 * dim + c] * x[1] + w[2 * dim + c] * x[2] + w[3 * dim + c] * x[3];
             const int dyn = which == 0 ? a.kdyn_off : a.vdyn_off;
@@ -1702,6 +1858,8 @@ kernel void k_score_pages_quest(device const float * A [[buffer(2)]], constant Q
         return;
     }
 
+    threadgroup_barrier(mem_flags::mem_device);
+
     device uint * topk_out = AUX + a.topk_off + (ulong) bg * a.topk_stride;
     if (nfar <= K_ret) {
         for (uint p = tid; p < nfar; p += 256u) {
@@ -1872,6 +2030,8 @@ kernel void k_score_pages_wht2(device const float * A [[buffer(2)]], constant Qu
         if (tid == 0) AUX[a.topk_cnt_off + bg] = 0u;
         return;
     }
+
+    threadgroup_barrier(mem_flags::mem_device);
 
     device uint * topk_out = AUX + a.topk_off + (ulong) bg * a.topk_stride;
     if (nfar <= K_ret) {

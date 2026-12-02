@@ -5,6 +5,7 @@ use std::fs::File;
 use std::os::unix::io::AsRawFd;
 
 pub const T_F32: u32 = 0;
+pub const T_Q4_0: u32 = 2;
 pub const T_Q5_0: u32 = 6;
 pub const T_Q8_0: u32 = 8;
 pub const T_Q4_K: u32 = 12;

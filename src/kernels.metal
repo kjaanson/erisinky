@@ -948,3 +948,225 @@ kernel void k_argmax2(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
     if (lane == 0) toks[a.out_index] = c;
 }
+
+// ---------------------------------------------------------------------------------------------
+// LoopCD (Loop-wise Contrastive Decoding, arXiv:2610.02185 & arXiv:2609.24196):
+//   1. k_loopcd_hidden:        in-place hidden extrapolation h_R <- h_R + omega * (h_R - h_ref)
+//   2. k_coda_cs_copy_f32:     save/restore coda Conv4 state (slots 18..23, 468 KiB) for read-only coda pass
+//   3. k_buf_copy_f32:         tiny float copy between Arena A and external LoopCdBuf
+//   4. k_lmhead_q6k_dual_f32:  B=1 single-weight-read Q6_K dual LM head (reads 380 MB weights ONCE!)
+//   5. k_loopcd_logits_{stats,reduce,apply}: exact full-vocab softcap + softmax top-2 margin + APC + contrast
+struct LoopCdHiddenArgs { uint dst_off, ref_off, n; float omega; };
+kernel void k_loopcd_hidden(device float * A [[buffer(2)]], constant LoopCdHiddenArgs & a [[buffer(5)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= a.n) return;
+    const float hr = A[a.dst_off + gid];
+    const float hb = A[a.ref_off + gid];
+    A[a.dst_off + gid] = hr + a.omega * (hr - hb);
+}
+
+struct CodaCsF32Args { uint base_off, n, restore, pad0; };
+kernel void k_coda_cs_copy_f32(device float * CS [[buffer(4)]], constant CodaCsF32Args & a [[buffer(5)]],
+                               device float * BAK [[buffer(8)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= a.n) return;
+    if (a.restore == 0u) BAK[gid] = CS[a.base_off + gid];
+    else CS[a.base_off + gid] = BAK[gid];
+}
+
+struct BufCopyArgs { uint a_off, ext_off, n, to_a; };
+kernel void k_buf_copy_f32(device uint * A [[buffer(2)]], constant BufCopyArgs & a [[buffer(5)]],
+                           device uint * DST [[buffer(8)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= a.n) return;
+    if (a.to_a == 0u) DST[a.ext_off + gid] = A[a.a_off + gid];
+    else A[a.a_off + gid] = DST[a.ext_off + gid];
+}
+
+struct LmHeadDualF32Args { uint w_lo, w_hi, row_bytes, n_vocab, K, xr_off, zr_off, pad0; };
+kernel void k_lmhead_q6k_dual_f32(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]],
+                                  constant LmHeadDualF32Args & a [[buffer(5)]],
+                                  device const float * XREF [[buffer(8)]], device float * ZREF [[buffer(9)]],
+                                  uint tg [[threadgroup_position_in_grid]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row0 = tg * MV_ROWS + sg * MV_NR;
+    if (row0 >= a.n_vocab) return;
+    const ulong wbase = (ulong(a.w_hi) << 32) | ulong(a.w_lo);
+    device const uchar * wp[MV_NR];
+    for (int rr = 0; rr < MV_NR; rr++) wp[rr] = W + wbase + (ulong) min(row0 + rr, a.n_vocab - 1u) * a.row_bytes;
+
+    const short tid = lane / 2, ix = lane % 2, ip = tid / 8, il = tid % 8, l0 = 4 * il, is = 8 * ip + l0 / 16;
+    const short y_offset = 128 * ip + l0, q_offset_l = 64 * ip + l0, q_offset_h = 32 * ip + l0;
+    const int nb = (int) (a.K / 256u);
+    device const float * xr = A + a.xr_off;
+    float sum_r[MV_NR] = {0.0f, 0.0f};
+    float sum_b[MV_NR] = {0.0f, 0.0f};
+    float yr[16], yb[16];
+
+    for (int i = ix; i < nb; i += 2) {
+        device const float * pr = xr + i * 256 + y_offset;
+        device const float * pb = XREF + i * 256 + y_offset;
+        for (short l = 0; l < 4; ++l) {
+            yr[4 * l + 0] = pr[l + 0];  yr[4 * l + 1] = pr[l + 32]; yr[4 * l + 2] = pr[l + 64]; yr[4 * l + 3] = pr[l + 96];
+            yb[4 * l + 0] = pb[l + 0];  yb[4 * l + 1] = pb[l + 32]; yb[4 * l + 2] = pb[l + 64]; yb[4 * l + 3] = pb[l + 96];
+        }
+        for (short row = 0; row < MV_NR; ++row) {
+            device const block_q6_K * b = (device const block_q6_K *) wp[row] + i;
+            device const uchar * q1 = b->ql + q_offset_l;
+            device const uchar * q2 = q1 + 32;
+            device const uchar * qh = b->qh + q_offset_h;
+            device const char  * sc = b->scales + is;
+            float4 sr = 0.0f, sb = 0.0f;
+            for (short l = 0; l < 4; ++l) {
+                const float w0 = (float) ((int8_t) ((q1[l] & 0xF) | ((qh[l] & 0x03) << 4)) - 32);
+                const float w1 = (float) ((int8_t) ((q2[l] & 0xF) | ((qh[l] & 0x0C) << 2)) - 32);
+                const float w2 = (float) ((int8_t) ((q1[l] >> 4)  | ((qh[l] & 0x30) << 0)) - 32);
+                const float w3 = (float) ((int8_t) ((q2[l] >> 4)  | ((qh[l] & 0xC0) >> 2)) - 32);
+                sr[0] += yr[4 * l + 0] * w0; sr[1] += yr[4 * l + 1] * w1; sr[2] += yr[4 * l + 2] * w2; sr[3] += yr[4 * l + 3] * w3;
+                sb[0] += yb[4 * l + 0] * w0; sb[1] += yb[4 * l + 1] * w1; sb[2] += yb[4 * l + 2] * w2; sb[3] += yb[4 * l + 3] * w3;
+            }
+            const float d = float(b->d);
+            sum_r[row] += d * (sr[0] * sc[0] + sr[1] * sc[2] + sr[2] * sc[4] + sr[3] * sc[6]);
+            sum_b[row] += d * (sb[0] * sc[0] + sb[1] * sc[2] + sb[2] * sc[4] + sb[3] * sc[6]);
+        }
+    }
+    for (int rr = 0; rr < MV_NR; rr++) {
+        const float vr = simd_sum(sum_r[rr]);
+        const float vb = simd_sum(sum_b[rr]);
+        if (lane == 0 && row0 + rr < a.n_vocab) {
+            A[a.zr_off + row0 + rr] = vr;
+            ZREF[row0 + rr] = vb;
+        }
+    }
+}
+
+struct LoopCdLogitsArgs {
+    uint n_vocab, stride, adaptive, pad0;
+    float omega, alpha, softcap, pad1;
+};
+
+inline float loopcd_softcap(float x, float c) {
+    return (c > 0.0f) ? (c * tanh(x / c)) : x;
+}
+
+kernel void k_loopcd_logits_stats(constant LoopCdLogitsArgs & a [[buffer(5)]],
+                                  device const float * ZR [[buffer(8)]],
+                                  device float4 * STATS [[buffer(10)]],
+                                  uint2 tgp [[threadgroup_position_in_grid]],
+                                  ushort tid [[thread_index_in_threadgroup]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_t1[8], s_t2[8], s_se[8];
+    threadgroup float tg_top1, tg_top2;
+    const uint tg = tgp.x, tok = tgp.y;
+    const ulong base = (ulong) tok * (ulong) a.stride;
+
+    float t1 = -INFINITY, t2 = -INFINITY;
+    float reg[8];
+    uint cnt = 0u;
+    for (uint i = tg * 256u + tid; i < a.n_vocab; i += 32768u) {
+        const float raw = ZR[base + i];
+        const float z = isnan(raw) ? -INFINITY : loopcd_softcap(raw, a.softcap);
+        if (cnt < 8u) reg[cnt] = z;
+        cnt++;
+        if (z >= t1) { t2 = t1; t1 = z; }
+        else if (z > t2) { t2 = z; }
+    }
+    // Exact tie-safe top-2 reduction across 32 lanes
+    const float sg_t1 = simd_max(t1);
+    const uint win_lane = simd_min((t1 == sg_t1) ? (uint) lane : 32u);
+    const float sg_t2 = simd_max(((uint) lane == win_lane) ? t2 : t1);
+    if (lane == 0u) { s_t1[sg] = sg_t1; s_t2[sg] = sg_t2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float v1 = (lane < 8u) ? s_t1[lane] : -INFINITY;
+        const float v2 = (lane < 8u) ? s_t2[lane] : -INFINITY;
+        const float g1 = simd_max(v1);
+        const uint wsg = simd_min((v1 == g1) ? (uint) lane : 32u);
+        const float g2 = simd_max(((uint) lane == wsg) ? v2 : v1);
+        if (lane == 0u) { tg_top1 = g1; tg_top2 = g2; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float se = 0.0f;
+    if (isfinite(tg_top1)) {
+        if (cnt <= 8u) {
+            for (uint k = 0u; k < cnt; k++) {
+                if (isfinite(reg[k])) se += exp(reg[k] - tg_top1);
+            }
+        } else {
+            for (uint i = tg * 256u + tid; i < a.n_vocab; i += 32768u) {
+                const float raw = ZR[base + i];
+                const float z = isnan(raw) ? -INFINITY : loopcd_softcap(raw, a.softcap);
+                if (isfinite(z)) se += exp(z - tg_top1);
+            }
+        }
+    }
+    se = simd_sum(se);
+    if (lane == 0u) s_se[sg] = se;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint s = 0u; s < 8u; s++) tot += s_se[s];
+        STATS[tok * 128u + tg] = float4(tg_top1, tg_top2, tot, 0.0f);
+    }
+}
+
+kernel void k_loopcd_logits_reduce(constant LoopCdLogitsArgs & a [[buffer(5)]],
+                                   device const float4 * STATS [[buffer(10)]],
+                                   device float4 * PARAMS [[buffer(11)]],
+                                   uint tok [[threadgroup_position_in_grid]],
+                                   ushort tid [[thread_index_in_threadgroup]],
+                                   ushort sg [[simdgroup_index_in_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_t1[4], s_t2[4], s_se[4];
+    threadgroup float g_top1, g_top2;
+    const float4 st = STATS[tok * 128u + tid];
+    const float t1 = st.x, t2 = st.y, se = st.z;
+
+    const float sg_t1 = simd_max(t1);
+    const uint win_lane = simd_min((t1 == sg_t1) ? (uint) lane : 32u);
+    const float sg_t2 = simd_max(((uint) lane == win_lane) ? t2 : t1);
+    if (lane == 0u) { s_t1[sg] = sg_t1; s_t2[sg] = sg_t2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float v1 = (lane < 4u) ? s_t1[lane] : -INFINITY;
+        const float v2 = (lane < 4u) ? s_t2[lane] : -INFINITY;
+        const float g1 = simd_max(v1);
+        const uint wsg = simd_min((v1 == g1) ? (uint) lane : 32u);
+        const float g2 = simd_max(((uint) lane == wsg) ? v2 : v1);
+        if (lane == 0u) { g_top1 = g1; g_top2 = g2; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float scaled = (isfinite(t1) && isfinite(g_top1)) ? (se * exp(t1 - g_top1)) : 0.0f;
+    scaled = simd_sum(scaled);
+    if (lane == 0u) s_se[sg] = scaled;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        const float Z = s_se[0] + s_se[1] + s_se[2] + s_se[3];
+        const float inv_z = (Z > 0.0f) ? (1.0f / Z) : 0.0f;
+        const float p1 = inv_z;
+        const float p2 = (isfinite(g_top2) && isfinite(g_top1)) ? (exp(g_top2 - g_top1) * inv_z) : 0.0f;
+        const float margin = clamp(p1 - p2, 0.0f, 1.0f);
+        const float omega_eff = (a.adaptive != 0u) ? (a.omega * (1.0f - margin)) : a.omega;
+        const float z_thresh = (a.alpha > 0.0f && isfinite(g_top1)) ? (g_top1 + log(a.alpha)) : -INFINITY;
+        PARAMS[tok] = float4(omega_eff, z_thresh, g_top1, margin);
+    }
+}
+
+kernel void k_loopcd_logits_apply(constant LoopCdLogitsArgs & a [[buffer(5)]],
+                                  device float * ZR [[buffer(8)]],
+                                  device const float * ZREF [[buffer(9)]],
+                                  device const float4 * PARAMS [[buffer(11)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, tok = gid.y;
+    if (i >= a.n_vocab) return;
+    const float4 pm = PARAMS[tok];
+    const float omega_eff = pm.x;
+    const float z_thresh = pm.y;
+    const ulong idx = (ulong) tok * (ulong) a.stride + i;
+    const float zr = loopcd_softcap(ZR[idx], a.softcap);
+    const float zb = loopcd_softcap(ZREF[idx], a.softcap);
+    const float z_out = (a.pad0 > 0u && i >= a.pad0) ? zr : (zr + omega_eff * (zr - zb));
+    ZR[idx] = (a.alpha > 0.0f && zr < z_thresh) ? -INFINITY : z_out;
+}

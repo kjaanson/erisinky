@@ -38,6 +38,23 @@ impl Gpu {
         g
     }
 
+    /// Compile an auxiliary Metal 4 library on this device and return pre-built pipeline states.
+    pub fn compile_lib(&self, src: &str, kernels: &[&str]) -> HashMap<String, Pso> {
+        let opts = MTLCompileOptions::new();
+        opts.setMathMode(MTLMathMode::Fast);
+        opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
+        let lib = self.dev
+            .newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
+            .unwrap_or_else(|e| panic!("Metal aux compile failed:\n{}", e.localizedDescription()));
+        let mut out = HashMap::new();
+        for &name in kernels {
+            let f = lib.newFunctionWithName(&NSString::from_str(name)).unwrap_or_else(|| panic!("aux kernel {name} missing"));
+            let p = self.dev.newComputePipelineStateWithFunction_error(&f).unwrap_or_else(|e| panic!("aux pso {name}: {}", e.localizedDescription()));
+            out.insert(name.to_string(), p);
+        }
+        out
+    }
+
     /// pipeline state by kernel name (compiled on first use; production kernels are pre-built at load)
     pub fn pso(&self, name: &str) -> Pso {
         if let Some(p) = self.psos.borrow().get(name) { return p.clone(); }

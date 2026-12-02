@@ -60,6 +60,55 @@ impl Tokenizer {
 
     pub fn is_special(&self, id: u32) -> bool { self.tok_type.get(id as usize) == Some(&3) }
 
+    /// Build a high-coverage, 100%-lossless draft shortlist for English/Code workloads:
+    /// includes all 256 raw byte tokens, all special tokens (`eos`, chat markers), all unique tokens
+    /// from `prompt_toks`, and the top `max_ascii` pure-ASCII tokens ranked by exact BPE merge frequency!
+    pub fn build_ascii_shortlist(&self, max_ascii: usize, prompt_toks: &[u32]) -> Vec<u32> {
+        let nv = self.id_to_tok.len();
+        let mut seen = vec![false; nv];
+        let mut ids: Vec<u32> = Vec::with_capacity(max_ascii + 4096);
+        {
+            let mut push_id = |id: u32| {
+                let i = id as usize;
+                if i < nv && !seen[i] {
+                    seen[i] = true;
+                    ids.push(id);
+                }
+            };
+            for &b in &self.byte_to_id { push_id(b); }
+            push_id(self.eos);
+            for &(_, sid) in &self.specials { push_id(sid); }
+            for &pt in prompt_toks { push_id(pt); }
+        }
+
+        // Map every merged token ID -> its exact BPE merge rank (lower rank = higher corpus frequency!)
+        let mut rank_of = vec![u32::MAX; nv];
+        for &(rank, merged_id) in self.merges.values() {
+            let m = merged_id as usize;
+            if m < nv && rank < rank_of[m] {
+                rank_of[m] = rank;
+            }
+        }
+        let mut ascii_cands: Vec<(u32, u32)> = Vec::with_capacity(nv / 2);
+        for id in 0..nv {
+            if seen[id] { continue; }
+            let bytes = self.decode_bytes(id as u32);
+            if !bytes.is_empty() && bytes.iter().all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || (0x20..0x7F).contains(&b)) {
+                ascii_cands.push((rank_of[id], id as u32));
+            }
+        }
+        ascii_cands.sort_unstable();
+        for &(_, id) in ascii_cands.iter().take(max_ascii) {
+            let i = id as usize;
+            if !seen[i] {
+                seen[i] = true;
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        ids
+    }
+
     /// Raw bytes of one token (special tokens rendered literally).
     pub fn decode_bytes(&self, id: u32) -> Vec<u8> {
         let t = &self.id_to_tok[id as usize];

@@ -27,6 +27,12 @@ impl Sampler {
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
+        self.sample_with_softcap(logits, self.softcap)
+    }
+
+    /// Sample from `logits` using an explicit `softcap` override (pass `0.0` when `logits` are
+    /// already post-softcap, e.g. from `LoopCD-Logits`/`Adaptive`).
+    pub fn sample_with_softcap(&mut self, logits: &[f32], softcap: f32) -> u32 {
         // top-k on raw logits (softcap is monotonic, so the order is the same)
         let k = self.top_k.min(logits.len());
         self.cand.clear();
@@ -43,7 +49,7 @@ impl Sampler {
             }
         }
         self.cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-        let c = self.softcap;
+        let c = softcap;
         let t = self.temp;
         let scaled: Vec<f32> = self.cand.iter().map(|&(x, _)| (if c > 0.0 { c * (x / c).tanh() } else { x }) / t).collect();
         let m = scaled[0];

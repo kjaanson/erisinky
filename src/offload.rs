@@ -18,7 +18,7 @@ use crate::batch::{BatchEngine, PagedKvPool, PrefixCache, SampleCfg, SeqSlot, KV
 use crate::engine::{
     slot_of, EmbedArgs, Engine, Layer, MoeGemmHArgs, TopkBArgs, VecAlloc, BLOCK, B_NVEC, C_ARGMAX, C_ATTN, C_COMB,
     C_COMB2, C_DOWN, C_EMBED, C_GATHER, C_GU, C_KVPREP, C_LMHEAD, C_MIXA, C_MIXF, C_OMIX, C_QKV, C_ROUTER, C_TOPK,
-    C_WO, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH, NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
+    C_WO, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH, NEXP, NH, NKV, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
 use crate::metal::{Buf, CmdBuf, Enc, Gpu, Pso};
 use objc2_foundation::NSString;
