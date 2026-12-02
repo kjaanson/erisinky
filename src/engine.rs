@@ -4991,13 +4991,21 @@ mod accum_layout_tests {
 
         // 2. k_moe_sg4 / k_moe_sg8 (situ=1 and situ=0) vs k_moe_gemm_t
         for &cnt in &[17usize, 73] {
+            // Q8_0 experts (34-byte blocks: f16 scale + 32 int8): the MoE GEMMs' deq16<EXP> covers the expert formats only, not BF16
             let k = 256usize;
-            let row_bytes = k * 2;
+            let row_bytes = k / 32 * 34;
             let exp_bytes = 2 * FF * row_bytes;
             let buf_w = gpu.buffer(exp_bytes);
             unsafe {
-                let wp = buf_w.contents().as_ptr() as *mut u16;
-                for i in 0..(2 * FF * k) { *wp.add(i) = make_bf16((((i * 11) % 19) as i32 - 9) as f32 * 0.02); }
+                let wp = buf_w.contents().as_ptr() as *mut u8;
+                let d = f32_to_f16(0.02).to_le_bytes();
+                for r in 0..2 * FF {
+                    for b in 0..k / 32 {
+                        let blk = wp.add(r * row_bytes + b * 34);
+                        *blk = d[0]; *blk.add(1) = d[1];
+                        for j in 0..32 { let i = r * k + b * 32 + j; *blk.add(2 + j) = ((((i * 11) % 19) as i32 - 9) as i8) as u8; }
+                    }
+                }
             }
             let xf_off = 0u32;
             let xh_off = (cnt * k) as u32;
@@ -5044,13 +5052,13 @@ mod accum_layout_tests {
                 let y_tiles = if situ == 1 { FF / 32 } else { (2 * FF) / 64 };
                 let ma = MoeGemmArgs {
                     w_lo: 0, w_hi: 0, expert_bytes: exp_bytes as u32, row_bytes: row_bytes as u32,
-                    wtype: 30, nrows: (2 * FF) as u32, k: k as u32, x_off: xf_off,
+                    wtype: T_Q8_0, nrows: (2 * FF) as u32, k: k as u32, x_off: xf_off,
                     gather: 1, perm_off, tiles_off: t32_off, ntiles_off: nt32_off,
                     out_off: oref_off, ldo, situ, scale_off: 0, beta: 2.0, lbeta: 4.0, pad2: [0.0; 2],
                 };
                 let mha = MoeGemmHArgs {
                     w_lo: 0, w_hi: 0, expert_bytes: exp_bytes as u32, row_bytes: row_bytes as u32,
-                    wtype: 30, nrows: (2 * FF) as u32, k: k as u32, xh_off,
+                    wtype: T_Q8_0, nrows: (2 * FF) as u32, k: k as u32, xh_off,
                     tiles_off: th_off, ntiles_off: nth_off, out_off: ogot_off, ldo,
                     situ, aw_off, beta: 2.0, lbeta: 4.0, scale_off: 0, pad: 0,
                 };
